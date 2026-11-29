@@ -24,9 +24,10 @@ class HybridPPOBridge:
     DONE = 3
 
     def __init__(self, executor, pairs, *, success_threshold=0.02,
-                 settle_seconds=1.0, max_low_steps=1000,
+                 settle_seconds=1.0, max_low_steps=5000,
                  shape_success_fn=None, final_settle_seconds=0.0,
-                 max_corrections=0, retreat_after_release=False):
+                 max_corrections=0, retreat_after_release=False,
+                 terminal_settle_seconds=0.0):
         if len(pairs) != 2:
             raise ValueError("Expected exactly two ordered source-destination pairs")
         if success_threshold <= 0 or settle_seconds < 0 or max_low_steps < 1:
@@ -42,6 +43,13 @@ class HybridPPOBridge:
         self.settle_steps = math.ceil(settle_seconds / executor.base.physics_dt)
         self.final_settle_steps = math.ceil(
             final_settle_seconds / executor.base.physics_dt)
+        if not math.isfinite(terminal_settle_seconds) or terminal_settle_seconds < 0:
+            raise ValueError("Invalid terminal settle duration")
+
+        self.terminal_settle_steps = math.ceil(
+            terminal_settle_seconds / executor.base.physics_dt
+        )
+
         self.max_corrections = max_corrections
         self.retreat_after_release = retreat_after_release
         if retreat_after_release and self.n != 1:
@@ -64,6 +72,14 @@ class HybridPPOBridge:
             self.n, device=self.device, dtype=torch.long)
         self.correction_count = torch.zeros(
             self.n, device=self.device, dtype=torch.long)
+        self.terminal_settling = torch.zeros(
+            self.n, device=self.device, dtype=torch.bool
+        )
+        self.grasp_retry_count = torch.zeros_like(self.low_steps)
+        self.total_grasp_retries = torch.zeros_like(self.low_steps)
+        self.lift_failure_ticks = torch.zeros_like(self.low_steps)
+        self.grasp_hand_start_z = self.ex.tcp()[:, 2].clone()
+
         self.prev_corners = self.ex.corners().clone()
 
     def observation(self):
@@ -78,6 +94,7 @@ class HybridPPOBridge:
             "ik_action_root": self.ex.action.clone(),        # (N,8)
             "phase": self.phase.clone(),                     # (N,)
             "pair_index": self.pair_index.clone(),           # (N,)
+            "correction": (self.correction_count > 0).clone(),
             "grasping": (self.ex.held_vertex >= 0).clone(),   # (N,)
             "pair_distances_m": pair_distances(self.ex.corners(), self.pairs),
         }
@@ -111,15 +128,46 @@ class HybridPPOBridge:
         if bool(correction.any()):
             kwargs["correction"] = correction
 
+            if self.n == 1 and self.terminal_settle_steps > 0:
+                kwargs["correction_pairs"] = self.pairs
+                kwargs["correction_threshold"] = self.threshold
+
         ok, info = self.ex.grasp_corner(source, **kwargs)
-        self.invalid |= active & ~ok
+        skipped = info.get(
+            "correction_skipped",
+            torch.zeros_like(active),
+        ) & active
+
+        failed = active & ~ok & ~skipped
+
+        self.invalid |= failed
         self.phase = torch.where(active & ok, self.CARRY, self.phase)
-        self.phase = torch.where(active & ~ok, self.DONE, self.phase)
+        self.phase = torch.where(failed, self.DONE, self.phase)
+
+        # Skipping an unnecessary correction is not a failed grasp.
+        self.phase = torch.where(skipped, self.SETTLE, self.phase)
+        self.terminal_settling |= skipped
+        self.wait_steps = torch.where(skipped, 0, self.wait_steps)
+
+        self.correction_count -= skipped.long()
         self.low_steps = torch.where(active, 0, self.low_steps)
+        self.grasp_retry_count = torch.where(
+            active, 0, self.grasp_retry_count
+        )
+        self.lift_failure_ticks = torch.where(
+            active, 0, self.lift_failure_ticks
+        )
+        self.grasp_hand_start_z = torch.where(
+            active, self.ex.tcp()[:, 2], self.grasp_hand_start_z
+        )
         # The scripted grasp takes physics steps and can move the cloth; avoid rewarding
         # those steps as if they were low-level policy actions.
         self.prev_corners = self.ex.corners().clone()
-        return self.observation(), {"pick_initialized": ok, "details": info}
+        return self.observation(), {
+            "pick_initialized": ok,
+            "correction_skipped": skipped,
+            "details": info,
+        }
 
     def step_low_level(self, action):
         """Advance ONE physics step for all N envs, return (obs, reward, done, info).
@@ -158,6 +206,70 @@ class HybridPPOBridge:
         released = active & status["released"]
         failure = active & (status["dropped"] | status["slipped"])
         timeout = active & (self.low_steps >= self.max_low_steps)
+
+        lift_failed = torch.zeros_like(active)
+        retried = torch.zeros_like(active)
+
+        # The learned policy still controls the lift.
+        # Only physical grasp recovery is scripted.
+        if (
+            self.n == 1
+            and self.ex.physical
+            and hasattr(self.ex, "retry_policy_grasp")
+        ):
+            hand_rise = (
+                self.ex.tcp()[:, 2] - self.grasp_hand_start_z
+            )
+
+            suspect = (
+                active
+                & ~released
+                & ~status["lift_verified"]
+                & (hand_rise >= self.ex.check_lift)
+            )
+
+            self.lift_failure_ticks = torch.where(
+                suspect, self.lift_failure_ticks + 1, 0
+            )
+
+            required = max(
+                1, math.ceil(1.0 / self.ex.base.physics_dt)
+            )
+
+            lift_failed = (
+                suspect
+                & (self.lift_failure_ticks >= required)
+            )
+
+            retry_mask = (
+                lift_failed
+                & (self.grasp_retry_count < 1)
+                & ~failure
+                & ~timeout
+            )
+
+            if bool(retry_mask.any()):
+                self.grasp_retry_count += retry_mask.long()
+                self.total_grasp_retries += retry_mask.long()
+
+                ok, _ = self.ex.retry_policy_grasp(retry_mask)
+                retried = retry_mask & ok
+
+                self.grasp_hand_start_z = torch.where(
+                    retried,
+                    self.ex.tcp()[:, 2],
+                    self.grasp_hand_start_z,
+                )
+
+                self.lift_failure_ticks = torch.where(
+                    retry_mask, 0, self.lift_failure_ticks
+                )
+
+            failure |= lift_failed & ~retried
+
+        # Releasing before lift verification is a failed attempt.
+        if self.ex.physical:
+            failure |= released & ~status["lift_verified"]
         # Released environments wait for cloth to settle before proceeding.
         self.phase = torch.where(released, self.SETTLE, self.phase)
         self.wait_steps = torch.where(released, 0, self.wait_steps)
@@ -175,7 +287,30 @@ class HybridPPOBridge:
             max(1, self.settle_steps),
         )
 
-        completed = settling & (self.wait_steps >= required_steps)
+        # The demo skips another correction check after exhausting
+        # the correction budget and proceeds to terminal settling.
+        if self.terminal_settle_steps > 0 and self.max_corrections > 0:
+            exhausted = (
+                (self.initial_pairs_completed >= 2)
+                & (self.correction_count >= self.max_corrections)
+            )
+            required_steps = torch.where(
+                exhausted,
+                max(1, self.settle_steps),
+                required_steps,
+            )
+
+        terminal_completed = (
+            settling
+            & self.terminal_settling
+            & (self.wait_steps >= self.terminal_settle_steps)
+        )
+
+        completed = (
+            settling
+            & ~self.terminal_settling
+            & (self.wait_steps >= required_steps)
+        )
 
         self.invalid |= completed & self.ex.physical & ~status["lift_verified"]
 
@@ -212,6 +347,17 @@ class HybridPPOBridge:
         request_pick = next_pair | correction_required
         final_pair = evaluate & ~correction_required
 
+        if self.terminal_settle_steps > 0:
+            start_terminal = final_pair
+            self.terminal_settling |= start_terminal
+
+            self.wait_steps = torch.where(
+                start_terminal, 0, self.wait_steps
+            )
+
+            final_pair = terminal_completed & ~self.invalid
+            self.terminal_settling &= ~terminal_completed
+
         self.phase = torch.where(
             request_pick, self.PICK, self.phase)
         self.phase = torch.where(
@@ -225,11 +371,21 @@ class HybridPPOBridge:
                 success[i] = bool(self.shape_success_fn(i))
 
         # Final success bonus only once, on completion; no false repeated bonus.
-        reward = fold_reward(before, after, self.pairs, success, failure)
-        reward = torch.where(active | completed, reward, torch.zeros_like(reward))
+        reward = fold_reward(
+            before, after, self.pairs, success,
+            failure | lift_failed,
+        )
+        reward = torch.where(
+            active | completed | terminal_completed,
+            reward,
+            torch.zeros_like(reward),
+        )
         done = self.phase == self.DONE
-        self.prev_corners = after
+        self.prev_corners = self.ex.corners().clone()
         return self.observation(), reward, done, {
+            "grasp_retry": retried.clone(),
+            "lift_failed": lift_failed.clone(),
+            "total_grasp_retries": self.total_grasp_retries.clone(),
             "phase": self.phase.clone(), "released": released,
             "pick_required": self.phase == self.PICK,
             "fold_success": success, "invalid": self.invalid.clone(),

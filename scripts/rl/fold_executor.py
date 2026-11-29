@@ -55,7 +55,7 @@ from rectangular_fold_geometry import (
 from cloth_corner_tracker import detect_corner_vertex_indices  # noqa: E402
 from physical_picker import as_tensor, create_picker, pinch_vertex  # noqa: E402
 
-from scripts.rl.fold_mdp import cloth_dropped, fold_success, pair_distances  # noqa: E402
+from scripts.rl.fold_mdp import cloth_dropped, fold_success, pair_distances, update_lift_reference, update_correction_streak  # noqa: E402
 from scripts.rl.fold_motion import (  # noqa: E402
     APPROACH_HEIGHT, RETREAT_HEIGHT, TOUCH_HEIGHT,
     carry_arc_corner_points, lower_goal, place_point_from_xy, smoothstep_path,
@@ -135,6 +135,10 @@ def configure_fold_cfg(cfg, num_envs, *, grasp_mode="physical", open_width=0.04,
     return cfg
 
 
+class CorrectionNotNeeded(Exception):
+    pass
+
+
 class BatchedFoldExecutor:
     def __init__(self, env, *, grasp_mode="physical", table_z=0.0, cloth_thickness=0.003, lift_height=0.12,
                  settle_seconds=3.0, grasp_radius=None,
@@ -144,7 +148,8 @@ class BatchedFoldExecutor:
                  free_speed=2.0,
                  grasp_settle_s=0.5, check_lift=0.02, check_lift_s=2.0, check_hold_s=1.0,
                  check_min_rise=0.015, quality_max=0.0, retries=1,
-                 slip_drift=0.02, drop_height=0.01, drop_hand_height=0.06):
+                 slip_drift=0.02, drop_height=0.01, drop_hand_height=0.06,
+                 retry_in_place=True):
         if grasp_mode not in GRASP_MODES:
             raise ValueError(f"grasp_mode must be one of {GRASP_MODES}")
         self.env = env
@@ -167,6 +172,7 @@ class BatchedFoldExecutor:
         self.check_hold_steps = math.ceil(check_hold_s / dt)
         self.check_min_rise, self.quality_max = check_min_rise, quality_max
         self.retries = retries if self.physical else 0
+        self.retry_in_place = bool(retry_in_place) and self.physical
         self.slip_drift, self.drop_height, self.drop_hand_height = slip_drift, drop_height, drop_hand_height
 
         self.action = torch.zeros(self.base.action_space.shape, device=self.device)
@@ -201,8 +207,13 @@ class BatchedFoldExecutor:
         self.policy_lift_verified = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.policy_slipped = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.policy_grip_start_z = torch.zeros(n, device=self.device)
+        self.policy_hand_ref_z = torch.zeros(n, device=self.device)
+        self.policy_correction = torch.zeros(
+            n, dtype=torch.bool, device=self.device
+        )
         self.policy_release_step = torch.full((n,), -1, dtype=torch.long, device=self.device)
         self.policy_step_index = 0
+        self._correction_check = None
 
     # ---------- reading state ----------
     def nodes(self):
@@ -307,6 +318,22 @@ class BatchedFoldExecutor:
         if self.physical and bool(self._carrying.any()):
             self._watch_transport()
 
+        if self._correction_check is not None:
+            check = self._correction_check
+            check["steps"] += 1
+
+            if check["steps"] % 8 == 0:
+                check["streak"], cancelled = update_correction_streak(
+                    self.corners(),
+                    check["pairs"],
+                    check["threshold"],
+                    self.held_vertex < 0,
+                    check["streak"],
+                )
+
+                if bool(cancelled.any()):
+                    raise CorrectionNotNeeded()
+
     def step_policy_action(self, policy_action, active=None, max_step_m=0.01):
         """Execute one policy (N, 8) root-frame absolute IK action.
 
@@ -368,15 +395,36 @@ class BatchedFoldExecutor:
         """Track lift, slip and drop using the ACTUAL selected grasp vertex."""
         point = self.held_grasp_point_position()
         active = self._carrying
-        rise = point[:, 2] - self.policy_grip_start_z
-        self.policy_lift_verified |= active & (rise >= self.check_min_rise)
+        self.policy_lift_verified, self.policy_hand_ref_z = (
+            update_lift_reference(
+                point[:, 2],
+                self.tcp()[:, 2],
+                self.policy_grip_start_z,
+                active,
+                self.policy_lift_verified,
+                self.policy_hand_ref_z,
+                self.check_min_rise,
+            )
+        )
+
+        # The demonstration monitors normal transport after
+        # grasp verification, but excludes low-arc corrections.
+        monitored = (
+            active
+            & self.policy_lift_verified
+            & ~self.policy_correction
+        )
         drift = torch.linalg.vector_norm((point - self.tcp()) - self.grasp_offset, dim=-1)
-        self.max_drift = torch.where(active, torch.maximum(self.max_drift, drift), self.max_drift)
-        self.policy_slipped |= active & (drift > self.slip_drift)
+        self.max_drift = torch.where(
+            monitored,
+            torch.maximum(self.max_drift, drift),
+            self.max_drift,
+        )
+        self.policy_slipped |= monitored & (drift > self.slip_drift)
         dropped_now = cloth_dropped(
-            point[:, 2], self.tcp()[:, 2], active,
+            point[:, 2], self.tcp()[:, 2], monitored,
             table_z=self.table_z, drop_height=self.drop_height,
-            drop_hand_height=self.drop_hand_height,
+            drop_hand_height=self.policy_hand_ref_z - self.table_z,
         )
         self.dropped |= dropped_now
         self._carrying &= ~dropped_now
@@ -505,7 +553,75 @@ class BatchedFoldExecutor:
         return quat
 
     def grasp_corner(self, source, active=None, pick_xy=None,
-                     policy_controls_lift=False, correction=None):
+                     policy_controls_lift=False, correction=None,
+                     correction_pairs=None, correction_threshold=0.05):
+
+        enabled = (
+            self.num_envs == 1
+            and correction is not None
+            and bool(correction.any())
+            and correction_pairs is not None
+        )
+
+        if enabled:
+            self._correction_check = {
+                "pairs": correction_pairs,
+                "threshold": correction_threshold,
+                "steps": 0,
+                "streak": torch.zeros(
+                    self.num_envs,
+                    dtype=torch.long,
+                    device=self.device,
+                ),
+            }
+
+        try:
+            return self._grasp_corner_impl(
+                source,
+                active=active,
+                pick_xy=pick_xy,
+                policy_controls_lift=policy_controls_lift,
+                correction=correction,
+            )
+
+        except CorrectionNotNeeded:
+            self._correction_check = None
+
+            mask = self._mask(active)
+
+            for i in torch.where(mask)[0].tolist():
+                self.pickers[i].release()
+
+            self.held_corner[mask] = -1
+            self.held_vertex[mask] = -1
+            self._carrying &= ~mask
+            self.policy_attempt_active &= ~mask
+
+            self.target_w = self.tcp().clone()
+            self.target_quat_w = as_tensor(
+                self.ee.data.target_quat_w
+            )[:, 0].clone()
+
+            self._write_pose()
+
+            if bool((self.action[mask, 7] < 0).any()):
+                self.set_gripper(False, mask)
+
+            up = self.tcp().clone()
+            up[:, 2] += 0.08
+
+            self.move(up, 120, mask, max_wait=60)
+
+            return torch.zeros_like(mask), {
+                "correction_skipped": mask.clone(),
+            }
+
+        finally:
+            self._correction_check = None
+
+    def _grasp_corner_impl(self, source, active=None, pick_xy=None,
+                          policy_controls_lift=False, correction=None,
+                          retry_vertex_ids=None):
         """Pick corner number source (N,) in active environments.
 
         Returns ok (N,) bool and info {"attempts": (N,), "rise_m": (N,), "corner_tcp_m": (N,)}.
@@ -532,7 +648,10 @@ class BatchedFoldExecutor:
 
         approach_quat = self.correction_grasp_quat(source, correction)
 
-        if pick_xy is not None:
+        if retry_vertex_ids is not None:
+            policy_vertex_ids = retry_vertex_ids
+            policy_target = self._vertices(policy_vertex_ids).clone()
+        elif pick_xy is not None:
             policy_target, policy_vertex_ids = self.policy_grasp_target(pick_xy)
         else:
             policy_target, policy_vertex_ids = None, None
@@ -541,7 +660,9 @@ class BatchedFoldExecutor:
         attempts = torch.zeros(n, dtype=torch.long, device=self.device)
         rise = torch.zeros(n, device=self.device)
         corner_tcp = torch.zeros(n, device=self.device)
-        for _ in range(1 + self.retries):
+        for attempt in range(
+            1 if retry_vertex_ids is not None else 1 + self.retries
+        ):
             trying = active & ~ok
             if not bool(trying.any()):
                 break
@@ -551,10 +672,18 @@ class BatchedFoldExecutor:
             safe = self.tcp().clone()
             safe[:, 2] = torch.maximum(safe[:, 2], above[:, 2])  # rise vertically before crossing the cloth
             speed = self.free_speed if self.physical else 1.0
-            self.move(safe, max(1, round(120 / speed)), trying)
-            self.move(above, max(1, round(240 / speed)), trying,
-                      goal_quat_w=approach_quat)
-            touch = self.grasp_target(source) if policy_target is None else policy_target.clone()
+            if retry_vertex_ids is None and (
+                attempt == 0 or not self.retry_in_place
+            ):
+                self.move(safe, max(1, round(120 / speed)), trying)
+                self.move(above, max(1, round(240 / speed)), trying,
+                          goal_quat_w=approach_quat)
+            if policy_target is None:
+                touch = self.grasp_target(source)
+            elif attempt > 0 and self.retry_in_place:
+                touch = self._vertices(policy_vertex_ids).clone()
+            else:
+                touch = policy_target.clone()
             # Physical: fingertips on the cloth (the table stops them). Virtual: 1.5 cm above the corner.
             touch[:, 2] += -self.press_depth if self.physical else TOUCH_HEIGHT
             reach_error = self.move(touch, max(1, round(180 / speed)), trying,
@@ -563,6 +692,8 @@ class BatchedFoldExecutor:
                 lifted = self.tcp().clone()
                 lifted[:, 2] += self.close_lift
                 self.move(lifted, max(1, round(60 / speed)), trying, max_wait=60)
+            # Stop checking before closing the fingers.
+            self._correction_check = None
             self.set_gripper(True, trying)
 
             attached = torch.zeros(n, dtype=torch.bool, device=self.device)
@@ -598,6 +729,16 @@ class BatchedFoldExecutor:
             self.policy_released &= ~passed
             self.policy_release_step = torch.where(passed, -1, self.policy_release_step)
             self.policy_lift_verified &= ~passed
+            self.policy_correction = torch.where(
+                passed, correction, self.policy_correction
+            )
+            self.policy_hand_ref_z = torch.where(
+                passed,
+                self.tcp()[:, 2],
+                self.policy_hand_ref_z,
+            )
+            if not policy_controls_lift:
+                self.policy_lift_verified |= passed
             self.policy_slipped &= ~passed
             self.dropped &= ~passed
             self.max_drift = torch.where(passed, 0.0, self.max_drift)
@@ -610,13 +751,53 @@ class BatchedFoldExecutor:
                 self.held_corner = torch.where(failed, torch.full_like(self.held_corner, -1), self.held_corner)
                 self.held_vertex = torch.where(failed, -1, self.held_vertex)
                 self.set_gripper(False, failed)
-                retreat = self.tcp().clone()
-                retreat[:, 2] += 0.05
-                self.move(retreat, 120, failed, max_wait=60)
+                if not self.retry_in_place:
+                    retreat = self.tcp().clone()
+                    retreat[:, 2] += 0.05
+                    self.move(retreat, 120, failed, max_wait=60)
         self.check_rise = torch.where(ok, rise, self.check_rise)
         verified = ok & (not self.physical or not policy_controls_lift)
         return ok, {"attempts": attempts, "rise_m": rise, "corner_tcp_m": corner_tcp,
                     "grasp_verified": verified}
+
+    def retry_policy_grasp(self, active):
+        """Regrasp the same vertex once, leaving lift to the policy."""
+        mask = self._mask(active)
+
+        if self.num_envs != 1 or not self.physical:
+            raise RuntimeError("Policy regrasp requires one physical environment")
+
+        if not bool(mask.any()) or bool((self.held_vertex[mask] < 0).any()):
+            raise RuntimeError("Missing vertex for policy regrasp")
+
+        source = self.held_corner.clone()
+        vertex_ids = self.held_vertex.clone()
+        correction = self.policy_correction.clone()
+
+        self._carrying &= ~mask
+        self.policy_attempt_active &= ~mask
+
+        for i in torch.where(mask)[0].tolist():
+            self.pickers[i].release()
+
+        self.held_corner[mask] = -1
+        self.held_vertex[mask] = -1
+
+        self.target_w = self.tcp().clone()
+        self.target_quat_w = as_tensor(
+            self.ee.data.target_quat_w
+        )[:, 0].clone()
+        self._write_pose()
+
+        self.set_gripper(False, mask)
+
+        return self._grasp_corner_impl(
+            source,
+            active=mask,
+            policy_controls_lift=True,
+            correction=correction,
+            retry_vertex_ids=vertex_ids,
+        )
 
     def _grasp_check(self, active):
         """Physical: settle, lift check_lift slowly, hold; the corner must follow. Same rule as the demo."""
@@ -694,6 +875,8 @@ class BatchedFoldExecutor:
         self.policy_slipped.zero_()
         self.policy_release_step.fill_(-1)
         self.policy_grip_start_z.zero_()
+        self.policy_hand_ref_z.zero_()
+        self.policy_correction.zero_()
         self.policy_step_index = 0
 
     def _mask(self, active):

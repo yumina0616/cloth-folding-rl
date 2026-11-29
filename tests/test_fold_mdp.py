@@ -91,3 +91,116 @@ def test_cloth_dropped_uses_table_height():
     # Same heights as env 1 above, shifted by a table at z = 0.5
     dropped = cloth_dropped(torch.tensor([0.505]), torch.tensor([0.65]), torch.tensor([True]), table_z=0.5)
     assert dropped.tolist() == [True]
+
+def test_dynamic_drop_reference():
+    dropped = cloth_dropped(
+        torch.tensor([0.005, 0.005, 0.005]),
+        torch.tensor([0.04, 0.02, 0.04]),
+        torch.tensor([True, True, False]),
+        drop_hand_height=torch.tensor([0.025, 0.025, 0.025]),
+    )
+
+    assert dropped.tolist() == [True, False, False]
+
+
+def test_lift_reference_recorded_once():
+    from scripts.rl.fold_mdp import update_lift_reference
+
+    verified, reference = update_lift_reference(
+        carried_z=torch.tensor([0.020, 0.008]),
+        hand_z=torch.tensor([0.025, 0.018]),
+        start_z=torch.tensor([0.003, 0.003]),
+        active=torch.tensor([True, True]),
+        lift_verified=torch.tensor([False, False]),
+        hand_ref_z=torch.zeros(2),
+    )
+
+    assert verified.tolist() == [True, False]
+
+    torch.testing.assert_close(
+        reference,
+        torch.tensor([0.025, 0.0]),
+    )
+
+    verified, reference = update_lift_reference(
+        carried_z=torch.tensor([0.040, 0.025]),
+        hand_z=torch.tensor([0.050, 0.030]),
+        start_z=torch.tensor([0.003, 0.003]),
+        active=torch.tensor([True, True]),
+        lift_verified=verified,
+        hand_ref_z=reference,
+    )
+
+    assert verified.tolist() == [True, True]
+
+    torch.testing.assert_close(
+        reference,
+        torch.tensor([0.025, 0.030]),
+    )
+
+
+def test_inactive_lift_does_not_update_reference():
+    from scripts.rl.fold_mdp import update_lift_reference
+
+    verified, reference = update_lift_reference(
+        carried_z=torch.tensor([0.040]),
+        hand_z=torch.tensor([0.050]),
+        start_z=torch.tensor([0.003]),
+        active=torch.tensor([False]),
+        lift_verified=torch.tensor([False]),
+        hand_ref_z=torch.zeros(1),
+    )
+
+    assert not verified.item()
+    assert reference.item() == 0.0
+
+
+def test_correction_requires_four_consecutive_checks():
+    from scripts.rl.fold_mdp import update_correction_streak
+
+    corners = with_pair_gaps(0.01, 0.01)[None]
+
+    active = torch.tensor([True])
+    streak = torch.zeros(1, dtype=torch.long)
+
+    for i in range(4):
+        streak, cancelled = update_correction_streak(
+            corners, PAIRS, 0.05, active, streak
+        )
+
+        assert streak.item() == i + 1
+        assert cancelled.item() == (i == 3)
+
+
+def test_correction_streak_resets_on_failure():
+    from scripts.rl.fold_mdp import update_correction_streak
+
+    corners = with_pair_gaps(0.01, 0.1)[None]
+
+    streak, cancelled = update_correction_streak(
+        corners,
+        PAIRS,
+        0.05,
+        torch.tensor([True]),
+        torch.tensor([3]),
+    )
+
+    assert streak.item() == 0
+    assert not cancelled.item()
+
+
+def test_inactive_correction_cannot_be_cancelled():
+    from scripts.rl.fold_mdp import update_correction_streak
+
+    corners = with_pair_gaps(0.01, 0.01)[None]
+
+    streak, cancelled = update_correction_streak(
+        corners,
+        PAIRS,
+        0.05,
+        torch.tensor([False]),
+        torch.tensor([3]),
+    )
+
+    assert streak.item() == 0
+    assert not cancelled.item()

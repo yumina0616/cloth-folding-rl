@@ -55,6 +55,7 @@ def main():
     parser.add_argument("--yaw_jitter", type=float, default=30.0)
     parser.add_argument("--max_corrections", type=int, default=2)
     parser.add_argument("--final_settle_seconds", type=float, default=3.0)
+    parser.add_argument("--terminal_settle_seconds", type=float, default=3.0)
     parser.add_argument(
         "--isaaclab", type=Path,
         default=Path.home() / "IsaacLab/isaaclab.sh"
@@ -90,6 +91,7 @@ def main():
         "yaw_jitter": args.yaw_jitter,
         "max_corrections": args.max_corrections,
         "final_settle_seconds": args.final_settle_seconds,
+        "terminal_settle_seconds": args.terminal_settle_seconds,
         "table_friction": 0.8,
         "table_static_friction": 0.85,
         "isaaclab": str(args.isaaclab.resolve()),
@@ -263,6 +265,7 @@ def main():
                 "--settle_seconds", "0.5",
                 "--max_corrections", str(args.max_corrections),
                 "--final_settle_seconds", str(args.final_settle_seconds),
+                "--terminal_settle_seconds", str(args.terminal_settle_seconds),
                 "--viz", "none",
                 "presets=isaacsim_physx",
             ]

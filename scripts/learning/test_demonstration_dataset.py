@@ -30,9 +30,9 @@ def make_episode(tmp_path, name="ep", overlap=False):
 
 def test_shapes_and_time_alignment(tmp_path):
     ep=load_episode(make_episode(tmp_path))
-    assert ep.observations.shape == (2,30)
+    assert ep.observations.shape == (2,33)
     assert ep.actions.shape == (2,2)
-    assert ep.low_observations.shape == (4,28)
+    assert ep.low_observations.shape == (4,29)
     assert ep.low_actions.shape == (4,8)
     # sample 0: state from t=0, target from t=1
     assert ep.low_observations[0,15] == pytest.approx(.2)
@@ -50,3 +50,23 @@ def test_episode_split(tmp_path):
     episodes=[load_episode(make_episode(tmp_path, f"ep{i}")) for i in range(3)]
     train,val=split_episodes(episodes,seed=5)
     assert {e.path for e in train}.isdisjoint({e.path for e in val})
+
+
+def test_legacy_dataset_new_observation_fields(tmp_path):
+
+    ep = load_episode(make_episode(tmp_path))
+
+    np.testing.assert_array_equal(
+        ep.high_observations[:, -3:],
+        [[1, 0, 0], [0, 1, 0]],
+    )
+
+    np.testing.assert_array_equal(
+        ep.low_observations[:, 23:25],
+        [[1, 0], [1, 0], [0, 1], [0, 1]],
+    )
+
+    np.testing.assert_array_equal(
+        ep.low_observations[:, -1],
+        [0, 0, 0, 0],
+    )

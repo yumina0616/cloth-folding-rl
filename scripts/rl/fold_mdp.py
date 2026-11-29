@@ -62,6 +62,22 @@ def cloth_dropped(carried_z, hand_z, grasping, table_z=0.0, drop_height=0.01, dr
     return grasping & corner_on_table & hand_up
 
 
+def update_lift_reference(
+    carried_z, hand_z, start_z, active,
+    lift_verified, hand_ref_z, min_rise=0.015,
+):
+    # Record the TCP height once when the cloth first follows the lift.
+    newly_verified = (
+        active
+        & ~lift_verified
+        & ((carried_z - start_z) >= min_rise)
+    )
+    hand_ref_z = torch.where(
+        newly_verified, hand_z, hand_ref_z
+    )
+    return lift_verified | newly_verified, hand_ref_z
+
+
 def fold_reward(previous_corners, current_corners, pairs, success, dropped):
     """Reward per environment -> (N,). success, dropped: (N,) bool."""
     # 1. 이전 평균 거리와 현재 평균 거리 계산
@@ -79,3 +95,21 @@ def fold_reward(previous_corners, current_corners, pairs, success, dropped):
     total_reward = dist_reward + success_bonus + drop_penalty + STEP_PENALTY
 
     return total_reward
+
+
+def update_correction_streak(
+    corners, pairs, threshold, active, streak,
+    required_checks=4,
+):
+    """Check whether an ungrasped correction can be cancelled."""
+    folded = fold_success(corners, pairs, threshold)
+
+    streak = torch.where(
+        active & folded,
+        streak + 1,
+        torch.zeros_like(streak),
+    )
+
+    cancelled = active & (streak >= required_checks)
+
+    return streak, cancelled
