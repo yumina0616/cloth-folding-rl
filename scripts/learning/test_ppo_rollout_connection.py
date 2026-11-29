@@ -100,7 +100,7 @@ def setup_modules(monkeypatch):
 def test_two_options_collect_settling_rewards_and_done(monkeypatch):
     setup_modules(monkeypatch)
     fn = load_collector()
-    fn.__globals__['policy_observation'] = lambda b, m, level: np.zeros(30 if level == 'high' else 28)
+    fn.__globals__['policy_observation'] = lambda b, m, level: np.zeros(33 if level == 'high' else 29)
     fn.__globals__['decode_action'] = lambda raw: np.array([0.5, 0.1])
     fn.__globals__['decode_low_action'] = lambda raw, lo, hi: np.ones(8)
     high, low = fn(FakeBridge(), FakeModel(2), FakeModel(8), 'physical',
@@ -116,7 +116,7 @@ def test_two_options_collect_settling_rewards_and_done(monkeypatch):
 def test_failed_pick_without_low_samples_is_not_updated(monkeypatch):
     setup_modules(monkeypatch)
     fn = load_collector()
-    fn.__globals__['policy_observation'] = lambda b, m, level: np.zeros(30)
+    fn.__globals__['policy_observation'] = lambda b, m, level: np.zeros(33)
     fn.__globals__['decode_action'] = lambda raw: np.array([0.5, 0.1])
     import pytest
     with pytest.raises(RuntimeError, match='No low-level samples'):
@@ -157,7 +157,7 @@ def test_correction_rollout(monkeypatch):
 
     fn.__globals__["policy_observation"] = (
         lambda b, m, level:
-        np.zeros(30 if level == "high" else 28)
+        np.zeros(33 if level == "high" else 29)
     )
 
     fn.__globals__["decode_action"] = (
@@ -198,3 +198,214 @@ def test_correction_rollout(monkeypatch):
     assert [sum(x.reward for x in ep) for ep in low] == [
         5.0, 5.0, 5.0
     ]
+
+
+class SkippedCorrectionFakeBridge(CorrectionFakeBridge):
+
+    def __init__(self):
+        super().__init__()
+
+        self.terminal_settling = torch.tensor([False])
+        self.skipped = False
+
+    def begin_pick(self, xy):
+
+        if self.completed_options == 2:
+
+            self.pick_order.append(int(self.pair_index[0]))
+
+            self.skipped = True
+            self.phase[0] = self.SETTLE
+            self.terminal_settling[0] = True
+
+            return None, {
+                "pick_initialized": torch.tensor([False]),
+                "correction_skipped": torch.tensor([True]),
+            }
+
+        return super().begin_pick(xy)
+
+    def step_low_level(self, action):
+
+        if self.skipped:
+
+            assert int(self.phase[0]) == self.SETTLE
+            assert self.terminal_settling[0]
+
+            self.phase[0] = self.DONE
+            self.terminal_settling[0] = False
+
+            return None, torch.tensor([10.0]), None, {
+                "status": {
+                    "slipped": torch.tensor([False]),
+                    "dropped": torch.tensor([False]),
+                    "lift_verified": torch.tensor([True]),
+                },
+                "timeout": torch.tensor([False]),
+                "released": torch.tensor([False]),
+                "invalid": torch.tensor([False]),
+            }
+
+        return super().step_low_level(action)
+
+
+def test_skipped_correction_has_no_low_level_samples(monkeypatch):
+
+    setup_modules(monkeypatch)
+
+    fn = load_collector()
+
+    fn.__globals__["policy_observation"] = (
+        lambda b, m, level:
+        np.zeros(33 if level == "high" else 29)
+    )
+
+    fn.__globals__["decode_action"] = (
+        lambda raw: np.array([0.5, 0.1])
+    )
+
+    fn.__globals__["decode_low_action"] = (
+        lambda raw, lo, hi: np.ones(8)
+    )
+
+    bridge = SkippedCorrectionFakeBridge()
+
+    high, low = fn(
+        bridge,
+        FakeModel(2),
+        FakeModel(8),
+        "physical",
+        (np.zeros(8), np.ones(8)),
+        max_iterations=20,
+    )
+
+    assert bridge.skipped
+    assert bridge.pick_order == [0, 1, 0]
+
+    assert len(high) == 1
+    assert len(high[0]) == 3
+
+    assert len(low) == 2
+    assert bridge.low_ticks == 2
+
+    assert [x.reward for x in high[0]] == [
+        5.0, 5.0, 10.0
+    ]
+
+    assert [x.done for x in high[0]] == [
+        False, False, True
+    ]
+
+    assert [sum(x.reward for x in ep) for ep in low] == [
+        5.0, 5.0
+    ]
+
+    assert all(ep[-1].done for ep in low)
+
+    skipped_events = [
+        event for event in bridge.rollout_events
+        if event["event"] == "correction_skipped"
+    ]
+
+    assert len(skipped_events) == 1
+
+    failed_picks = [
+        event for event in bridge.rollout_events
+        if event["event"] == "pick"
+        and not event["initialized"]
+    ]
+
+    assert len(failed_picks) == 0
+
+
+class RetryFakeBridge(FakeBridge):
+
+    def __init__(self):
+        super().__init__()
+        self.retried = False
+        self.pick_calls = 0
+
+    def begin_pick(self, xy):
+        self.pick_calls += 1
+        return super().begin_pick(xy)
+
+    def step_low_level(self, action):
+
+        if self.phase[0] == self.CARRY and not self.retried:
+
+            self.retried = True
+            self.low_ticks += 1
+
+            return None, torch.tensor([-1.0]), None, {
+                "grasp_retry": torch.tensor([True]),
+                "lift_failed": torch.tensor([True]),
+                "status": {
+                    "slipped": torch.tensor([False]),
+                    "dropped": torch.tensor([False]),
+                    "lift_verified": torch.tensor([False]),
+                },
+                "timeout": torch.tensor([False]),
+                "released": torch.tensor([False]),
+                "invalid": torch.tensor([False]),
+            }
+
+        return super().step_low_level(action)
+
+
+def test_retry_splits_low_trajectory_not_high_option(monkeypatch):
+
+    setup_modules(monkeypatch)
+
+    fn = load_collector()
+
+    fn.__globals__["policy_observation"] = (
+        lambda b, m, level:
+        np.zeros(33 if level == "high" else 29)
+    )
+
+    fn.__globals__["decode_action"] = (
+        lambda raw: np.array([0.5, 0.1])
+    )
+
+    fn.__globals__["decode_low_action"] = (
+        lambda raw, lo, hi: np.ones(8)
+    )
+
+    bridge = RetryFakeBridge()
+
+    high, low = fn(
+        bridge,
+        FakeModel(2),
+        FakeModel(8),
+        "physical",
+        (np.zeros(8), np.ones(8)),
+        max_iterations=20,
+    )
+
+    assert bridge.retried
+    assert bridge.pick_calls == 2
+
+    assert len(high) == 1
+    assert len(high[0]) == 2
+    assert len(low) == 3
+
+    assert [x.reward for x in high[0]] == [
+        4.0, 5.0
+    ]
+
+    assert [x.done for x in high[0]] == [
+        False, True
+    ]
+
+    assert [sum(x.reward for x in ep) for ep in low] == [
+        -1.0, 5.0, 5.0
+    ]
+
+    assert all(ep[-1].done for ep in low)
+
+    assert sum(len(ep) for ep in low) == bridge.low_ticks
+
+    assert sum(
+        event["event"] == "grasp_retry"
+        for event in bridge.rollout_events
+    ) == 1

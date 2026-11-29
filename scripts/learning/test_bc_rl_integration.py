@@ -23,7 +23,7 @@ CORNERS = np.array([
 
 
 def test_high_pick_matches_bridge_world_xy():
-    obs = encode_observation(CORNERS, PAIRS, "physical")
+    obs = encode_observation(CORNERS, PAIRS, "physical", 0, False)
     pick = np.array([0.36, -0.19], dtype=np.float32)
     prediction = normalize_action(pick)
     recovered = decode_action(prediction)
@@ -39,7 +39,7 @@ def test_low_action_uses_same_root_frame_and_eight_dimensions():
     upper = np.array([0.8, 0.4, 0.5, 1, 1, 1, 1, 1], dtype=np.float32)
     pair_distances = np.array([0.3, 0.3], dtype=np.float32)
     obs = encode_low_observation(CORNERS, np.array([0.3, -0.1, 0.15]),
-                                 previous_ik, 0, True, pair_distances)
+                                 previous_ik, 0, True, pair_distances, False)
     encoded = normalize_low_action(next_ik, lower, upper)
     decoded = decode_low_action(encoded, lower, upper)
     assert obs.shape == (LOW_OBS_SIZE,)
@@ -109,3 +109,90 @@ def test_encoded_bc_actions_reach_bridge_without_dimension_conversion():
     assert info["released"].item()
     assert bridge.phase.item() == bridge.PICK  # settling completed
     assert bridge.pair_index.item() == 1
+
+
+def test_high_observation_pair_and_correction():
+
+    for pair_index in (0, 1):
+        for correction in (False, True):
+
+            obs = encode_observation(
+                CORNERS,
+                PAIRS,
+                "physical",
+                pair_index,
+                correction,
+            )
+
+            assert obs.shape == (33,)
+            assert obs.dtype == np.float32
+
+            expected = [
+                float(pair_index == 0),
+                float(pair_index == 1),
+                float(correction),
+            ]
+
+            np.testing.assert_array_equal(
+                obs[-3:], expected
+            )
+
+
+def test_low_observation_pair_and_correction():
+
+    previous = np.array(
+        [.3, -.1, .15, 1., 0., 0., 0., -1.],
+        dtype=np.float32,
+    )
+
+    for pair_index in (0, 1):
+        for correction in (False, True):
+
+            obs = encode_low_observation(
+                CORNERS,
+                np.array([.3, -.1, .15]),
+                previous,
+                pair_index,
+                True,
+                np.array([.3, .3]),
+                correction,
+            )
+
+            assert obs.shape == (29,)
+            assert obs.dtype == np.float32
+
+            np.testing.assert_array_equal(
+                obs[23:25],
+                [1, 0] if pair_index == 0 else [0, 1],
+            )
+
+            assert obs[-1] == float(correction)
+
+
+def test_bridge_observation_correction_flag():
+
+    ex = _FakeExecutor()
+    bridge = HybridPPOBridge(ex, PAIRS)
+
+    obs = bridge.observation()
+
+    assert obs["pair_index"].item() == 0
+    assert not obs["correction"].item()
+
+    bridge.pair_index[0] = 1
+
+    obs = bridge.observation()
+
+    assert obs["pair_index"].item() == 1
+    assert not obs["correction"].item()
+
+    bridge.correction_count[0] = 1
+
+    obs = bridge.observation()
+
+    assert obs["pair_index"].item() == 1
+    assert obs["correction"].item()
+
+    bridge.reset_tracking()
+
+    assert not bridge.observation()["correction"].item()

@@ -356,3 +356,314 @@ def test_no_retreat_without_verified_lift():
     assert done.all()
     assert info["invalid"].all()
     assert ex.retreat_calls == 0
+
+
+def make_terminal_bridge():
+    ex = MockExecutor(n=1)
+
+    bridge = HybridPPOBridge(
+        ex, [(0, 1), (2, 3)],
+        settle_seconds=0.5,
+        final_settle_seconds=1.0,
+        terminal_settle_seconds=1.0,
+        max_low_steps=20,
+        max_corrections=2,
+    )
+
+    return ex, bridge
+
+
+def test_terminal_settling_delays_success():
+    ex, b = make_terminal_bridge()
+
+    complete_placement(ex, b)
+    b.begin_pick(torch.zeros((1, 2)))
+
+    ex.corners_tensor[:, 1] = ex.corners_tensor[:, 0]
+    ex.corners_tensor[:, 3] = ex.corners_tensor[:, 2]
+
+    ex.next_release[:] = True
+    b.step_low_level(valid_action(ex))
+    ex.next_release[:] = False
+
+    for _ in range(b.settle_steps + b.final_settle_steps):
+        _, _, done, info = b.step_low_level(valid_action(ex))
+        assert not done.any()
+        assert not info["fold_success"].any()
+
+    assert b.terminal_settling.all()
+
+    for _ in range(b.terminal_settle_steps - 1):
+        _, _, done, _ = b.step_low_level(valid_action(ex))
+        assert not done.any()
+
+    _, reward, done, info = b.step_low_level(valid_action(ex))
+
+    assert done.all()
+    assert info["fold_success"].all()
+    assert (reward >= 9).all()
+
+
+def test_terminal_settling_rechecks_distance():
+    ex, b = make_terminal_bridge()
+
+    complete_placement(ex, b)
+    b.begin_pick(torch.zeros((1, 2)))
+
+    ex.corners_tensor[:, 1] = ex.corners_tensor[:, 0]
+    ex.corners_tensor[:, 3] = ex.corners_tensor[:, 2]
+
+    ex.next_release[:] = True
+    b.step_low_level(valid_action(ex))
+    ex.next_release[:] = False
+
+    for _ in range(b.settle_steps + b.final_settle_steps):
+        b.step_low_level(valid_action(ex))
+
+    assert b.terminal_settling.all()
+
+    # The cloth unfolds slightly during terminal settling.
+    ex.corners_tensor[:, 1, 0] += 0.1
+
+    for _ in range(b.terminal_settle_steps):
+        _, _, done, info = b.step_low_level(valid_action(ex))
+
+    assert done.all()
+    assert not info["fold_success"].any()
+
+
+def test_correction_starts_before_terminal_settling():
+    ex, b = make_terminal_bridge()
+
+    complete_placement(ex, b)
+
+    _, _, done, info = complete_placement(ex, b)
+
+    assert not done.any()
+    assert info["correction_required"].all()
+    assert not b.terminal_settling.any()
+    assert int(b.phase[0]) == b.PICK
+    assert int(b.correction_count[0]) == 1
+
+
+def test_skipped_correction_is_not_pick_failure(monkeypatch):
+    ex, b = make_terminal_bridge()
+
+    complete_placement(ex, b)
+    complete_placement(ex, b)
+
+    assert int(b.phase[0]) == b.PICK
+    assert int(b.correction_count[0]) == 1
+
+    def skip_grasp(source, **kwargs):
+        assert kwargs["correction"].all()
+        assert kwargs["correction_pairs"] == b.pairs
+        assert kwargs["correction_threshold"] == b.threshold
+
+        ex.corners_tensor[:, 1] = ex.corners_tensor[:, 0]
+        ex.corners_tensor[:, 3] = ex.corners_tensor[:, 2]
+
+        return torch.tensor([False]), {
+            "correction_skipped": torch.tensor([True])
+        }
+
+    monkeypatch.setattr(ex, "grasp_corner", skip_grasp)
+
+    _, info = b.begin_pick(torch.zeros((1, 2)))
+
+    assert info["correction_skipped"].all()
+    assert not info["pick_initialized"].any()
+    assert not b.invalid.any()
+    assert b.terminal_settling.all()
+    assert int(b.phase[0]) == b.SETTLE
+    assert int(b.correction_count[0]) == 0
+
+    for _ in range(b.terminal_settle_steps):
+        _, reward, done, info = b.step_low_level(
+            valid_action(ex)
+        )
+
+    assert done.all()
+    assert info["fold_success"].all()
+    assert not info["invalid"].any()
+    assert (reward >= 9).all()
+
+
+class RetryMockExecutor(MockExecutor):
+
+    def __init__(self):
+        super().__init__(n=1)
+
+        self.check_lift = 0.02
+        self.hand_z = 0.0
+        self.retry_calls = 0
+        self.retry_ok = True
+
+        self.lift_verified[:] = False
+
+    def tcp(self):
+        result = torch.zeros((1, 3))
+        result[:, 2] = self.hand_z
+        return result
+
+    def retry_policy_grasp(self, active):
+
+        assert active.all()
+        assert self.held_vertex.item() >= 0
+
+        self.retry_calls += 1
+        self.hand_z = 0.0
+        self.lift_verified[:] = False
+
+        return torch.tensor([self.retry_ok]), {}
+
+
+def make_retry_bridge():
+    ex = RetryMockExecutor()
+
+    b = HybridPPOBridge(
+        ex,
+        [(0, 1), (2, 3)],
+        settle_seconds=0.5,
+        max_low_steps=20,
+    )
+
+    b.begin_pick(torch.zeros((1, 2)))
+
+    return ex, b
+
+
+def trigger_lift_failure(ex, b):
+
+    ex.hand_z = 0.03
+
+    _, _, done, info = b.step_low_level(valid_action(ex))
+
+    assert not done.any()
+    assert not info["lift_failed"].any()
+
+    return b.step_low_level(valid_action(ex))
+
+
+def test_verified_lift_does_not_retry():
+
+    ex, b = make_retry_bridge()
+
+    ex.hand_z = 0.03
+    ex.lift_verified[:] = True
+
+    for _ in range(4):
+        _, _, done, info = b.step_low_level(valid_action(ex))
+
+        assert not done.any()
+        assert not info["lift_failed"].any()
+
+    assert ex.retry_calls == 0
+
+
+def test_transient_lift_failure_does_not_retry():
+
+    ex, b = make_retry_bridge()
+
+    ex.hand_z = 0.03
+
+    b.step_low_level(valid_action(ex))
+
+    ex.lift_verified[:] = True
+
+    _, _, done, info = b.step_low_level(valid_action(ex))
+
+    assert not done.any()
+    assert not info["lift_failed"].any()
+    assert ex.retry_calls == 0
+    assert b.lift_failure_ticks.item() == 0
+
+
+def test_policy_grasp_retries_once():
+
+    ex, b = make_retry_bridge()
+
+    _, reward, done, info = trigger_lift_failure(ex, b)
+
+    assert info["lift_failed"].all()
+    assert info["grasp_retry"].all()
+    assert not info["invalid"].any()
+    assert not done.any()
+
+    assert int(b.phase[0]) == b.CARRY
+    assert ex.retry_calls == 1
+    assert ex.pick_calls == 1
+
+    assert b.low_steps.item() == 2
+    assert b.total_grasp_retries.item() == 1
+
+    assert reward.item() < 0
+
+
+def test_successful_retry_continues_folding():
+
+    ex, b = make_retry_bridge()
+
+    trigger_lift_failure(ex, b)
+
+    ex.hand_z = 0.03
+    ex.lift_verified[:] = True
+
+    b.step_low_level(valid_action(ex))
+
+    ex.next_release[:] = True
+    b.step_low_level(valid_action(ex))
+
+    ex.next_release[:] = False
+
+    for _ in range(5):
+        if int(b.phase[0]) != b.SETTLE:
+            break
+
+        b.step_low_level(valid_action(ex))
+
+    assert not b.invalid.any()
+    assert int(b.phase[0]) == b.PICK
+    assert b.pair_index.item() == 1
+    assert ex.retry_calls == 1
+
+    b.begin_pick(torch.zeros((1, 2)))
+
+    assert b.grasp_retry_count.item() == 0
+    assert b.total_grasp_retries.item() == 1
+
+
+def test_second_lift_failure_ends_episode():
+
+    ex, b = make_retry_bridge()
+
+    trigger_lift_failure(ex, b)
+
+    _, reward, done, info = trigger_lift_failure(ex, b)
+
+    assert done.all()
+    assert info["invalid"].all()
+    assert info["lift_failed"].all()
+    assert not info["grasp_retry"].any()
+
+    assert ex.retry_calls == 1
+    assert ex.pick_calls == 1
+
+    assert reward.item() < 0
+
+
+def test_failed_scripted_regrasp_ends_episode():
+
+    ex, b = make_retry_bridge()
+
+    ex.retry_ok = False
+
+    _, reward, done, info = trigger_lift_failure(ex, b)
+
+    assert done.all()
+    assert info["invalid"].all()
+    assert info["lift_failed"].all()
+    assert not info["grasp_retry"].any()
+
+    assert ex.retry_calls == 1
+    assert reward.item() < 0

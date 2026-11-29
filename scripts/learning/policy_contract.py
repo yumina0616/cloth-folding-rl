@@ -1,7 +1,7 @@
 """Input/output rules for separate high-level pick and low-level cloth-folding policies.
 
-High-level: 30-D cloth/goal/mode observation -> normalized pick XY (2-D).
-Low-level: 28-D cloth/TCP/IK/phase observation -> normalized absolute IK action (8-D).
+High-level: 33-D cloth/goal/mode observation -> normalized pick XY (2-D).
+Low-level: 29-D cloth/TCP/IK/phase observation -> normalized absolute IK action (8-D).
 
 Coordinate frames:
   High pick XY, cloth corners and TCP: WORLD frame, metres.
@@ -14,14 +14,14 @@ import gymnasium as gym
 import numpy as np
 
 # This is a NEW contract. Legacy 4-D pick+place checkpoints are incompatible.
-VERSION = "cloth-hierarchical-v2"
+VERSION = "cloth-hierarchical-v3"
 MODES = ("virtual", "physical")
 XY_LOW = np.array([.15, -.42], dtype=np.float32)
 XY_HIGH = np.array([.78, .42], dtype=np.float32)
 
-HIGH_OBS_SIZE = 30  # corners XYZ (12), goal pairs (16), grasp mode (2)
+HIGH_OBS_SIZE = 33  # corners (12), goals (16), mode (2), pair (2), correction (1)
 HIGH_ACTION_SIZE = 2  # world-frame pick XY
-LOW_OBS_SIZE = 28  # corners (12), tcp (3), previous IK (8), pair (2), grasp (1), distances (2)
+LOW_OBS_SIZE = 29  # corners (12), tcp (3), previous IK (8), pair (2), grasp (1), distances (2), correction (1)
 LOW_ACTION_SIZE = 8  # robot-root [x, y, z, qw, qx, qy, qz, gripper]
 OBS_SIZE = HIGH_OBS_SIZE  # compatibility with references to old observation size
 
@@ -33,8 +33,13 @@ def finite_array(value, shape):
     return result
 
 
-def encode_observation(corners, pairs, grasp_mode):
-    """Legacy 30-D HIGH-LEVEL observation, unchanged."""
+def encode_observation(corners, pairs, grasp_mode,
+                       pair_index, correction):
+    """33-D high-level observation including active pair and correction."""
+    if int(pair_index) != pair_index or int(pair_index) not in (0, 1):
+        raise ValueError("pair_index must be 0 or 1")
+    if not isinstance(correction, (bool, np.bool_)):
+        raise ValueError("correction must be a boolean")
     corners = finite_array(corners, (4, 3)).copy()
     if grasp_mode not in MODES:
         raise ValueError(f"Unknown grasp mode: {grasp_mode}")
@@ -49,7 +54,12 @@ def encode_observation(corners, pairs, grasp_mode):
     corners[:, :2] = 2 * (corners[:, :2] - XY_LOW) / (XY_HIGH - XY_LOW) - 1
     corners[:, 2] /= .3
     mode = np.array([grasp_mode == name for name in MODES], dtype=np.float32)
-    return np.concatenate((corners.ravel(), goals.ravel(), mode))
+    pair = np.eye(2, dtype=np.float32)[int(pair_index)]
+    correction_flag = np.array([float(correction)], dtype=np.float32)
+    return np.concatenate((
+        corners.ravel(), goals.ravel(), mode,
+        pair, correction_flag,
+    ))
 
 
 def normalize_action(world_xy):
@@ -67,11 +77,12 @@ def decode_action(action):
 
 
 def encode_low_observation(corners_w, tcp_w, previous_ik_action_root,
-                           pair_index, grasping, pair_distances_m):
-    """Low-level observation (28,) for one environment.
+                           pair_index, grasping, pair_distances_m,
+                           correction):
+    """Low-level observation (29,) for one environment.
 
     Order MUST match the PPO bridge: corners_w(12), tcp_w(3), previous root IK(8),
-    pair_index one-hot(2), grasping(1), pair_distances_m(2).
+    pair_index one-hot(2), grasping(1), pair_distances_m(2), correction(1).
     Use the state observed BEFORE issuing the next policy action.
     """
     corners = finite_array(corners_w, (4, 3))
@@ -83,8 +94,15 @@ def encode_low_observation(corners_w, tcp_w, previous_ik_action_root,
     if not isinstance(grasping, (bool, np.bool_)):
         raise ValueError("grasping must be a boolean")
     pair = np.eye(2, dtype=np.float32)[int(pair_index)]
-    return np.concatenate((corners.ravel(), tcp, ik, pair,
-                           np.array([float(grasping)], dtype=np.float32), distances))
+    if not isinstance(correction, (bool, np.bool_)):
+        raise ValueError("correction must be a boolean")
+
+    return np.concatenate((
+        corners.ravel(), tcp, ik, pair,
+        np.array([float(grasping)], dtype=np.float32),
+        distances,
+        np.array([float(correction)], dtype=np.float32),
+    ))
 
 
 def _check_low_bounds(low, high):
