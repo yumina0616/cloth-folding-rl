@@ -1,4 +1,4 @@
-﻿import numpy as np
+import numpy as np
 import pytest
 import torch
 
@@ -34,7 +34,7 @@ class FakeHighPolicy:
         self.calls = 0
 
     def predict(self, obs, deterministic=True):
-        assert obs.shape == (30,)
+        assert obs.shape == (33,)
         assert deterministic
 
         self.calls += 1
@@ -56,7 +56,7 @@ class FakeDiffusionAgent:
         self.remaining_actions = 0
 
     def predict_command(self, obs):
-        assert obs.shape == (28,)
+        assert obs.shape == (29,)
 
         self.calls += 1
 
@@ -124,6 +124,7 @@ class FakeBridge:
             "tcp_w": self.ex.action[:, :3],
             "ik_action_root": self.ex.action.clone(),
             "pair_index": self.pair_index.clone(),
+            "correction": (self.correction_count > 0).clone(),
             "grasping": self.phase == self.CARRY,
             "pair_distances_m": distances,
         }
@@ -348,3 +349,142 @@ def test_iteration_limit():
             FakeDiffusionAgent(),
             max_iterations=1,
         )
+
+
+class RetryFakeBridge(FakeBridge):
+
+    def __init__(self):
+        super().__init__()
+        self.retried = False
+
+    def step_low_level(self, action):
+
+        if int(self.phase[0]) == self.CARRY and not self.retried:
+
+            self.retried = True
+            self.carry_calls += 1
+            self.low_steps += 1
+
+            return (
+                self.observation(),
+                torch.tensor([-1.0]),
+                torch.tensor([False]),
+                {
+                    "grasp_retry": torch.tensor([True]),
+                    "lift_failed": torch.tensor([True]),
+                    "total_grasp_retries": torch.tensor([1]),
+                    "released": torch.tensor([False]),
+                    "fold_success": torch.tensor([False]),
+                    "invalid": torch.tensor([False]),
+                    "timeout": torch.tensor([False]),
+                    "phase": self.phase.clone(),
+                    "pair_index": self.pair_index.clone(),
+                    "status": {
+                        "dropped": torch.tensor([False]),
+                        "slipped": torch.tensor([False]),
+                        "lift_verified": torch.tensor([False]),
+                    },
+                },
+            )
+
+        return super().step_low_level(action)
+
+
+def test_regrasp_discards_old_diffusion_plan():
+
+    bridge = RetryFakeBridge()
+    high = FakeHighPolicy()
+    agent = FakeDiffusionAgent()
+
+    result = run_diffusion_episode(
+        bridge, high, agent,
+        max_iterations=20,
+    )
+
+    assert result["success"]
+    assert bridge.retried
+
+    assert high.calls == 2
+    assert bridge.pick_calls == 2
+    assert agent.calls == 3
+
+    assert result["total_low_steps"] == 3
+    assert result["diffusion_plans"] == 3
+
+    assert agent.remaining_actions == 0
+
+    failures = [
+        event for event in result["transitions"]
+        if event["event"] == "lift_failure"
+    ]
+
+    assert len(failures) == 1
+    assert failures[0]["retried"]
+    assert failures[0]["total_grasp_retries"] == 1
+
+
+class SkippedCorrectionFakeBridge(FakeBridge):
+
+    def __init__(self):
+        super().__init__(correction=True)
+        self.skipped = False
+
+    def begin_pick(self, pick_xy):
+
+        if self.correction_count.item() > 0:
+
+            self.skipped = True
+            self.pick_calls += 1
+
+            self.picked_pairs.append(
+                int(self.pair_index[0])
+            )
+
+            for src, dst in self.pairs:
+                self.ex._corners[0, src] = (
+                    self.ex._corners[0, dst]
+                )
+
+            self.phase[0] = self.SETTLE
+
+            return self.observation(), {
+                "pick_initialized": torch.tensor([False]),
+                "correction_skipped": torch.tensor([True]),
+            }
+
+        return super().begin_pick(pick_xy)
+
+
+def test_skipped_correction_does_not_generate_actions():
+
+    bridge = SkippedCorrectionFakeBridge()
+    high = FakeHighPolicy()
+    agent = FakeDiffusionAgent()
+
+    result = run_diffusion_episode(
+        bridge, high, agent,
+        max_iterations=20,
+    )
+
+    assert result["success"]
+    assert not result["invalid"]
+    assert bridge.skipped
+
+    assert high.calls == 3
+    assert agent.calls == 2
+
+    assert result["total_low_steps"] == 2
+    assert result["diffusion_plans"] == 2
+
+    skipped = [
+        event for event in result["transitions"]
+        if event["event"] == "correction_skipped"
+    ]
+
+    assert len(skipped) == 1
+
+    assert not any(
+        event["event"] == "pick"
+        and not event["initialized"]
+        for event in result["transitions"]
+    )

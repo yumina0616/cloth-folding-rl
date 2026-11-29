@@ -1,4 +1,4 @@
-﻿"""Execute a diffusion-controlled folding episode."""
+"""Execute a diffusion-controlled folding episode."""
 
 import numpy as np
 import torch
@@ -26,12 +26,16 @@ def policy_observation(bridge, level):
     state = bridge.observation()
 
     corners = as_numpy(state["corners_w"])[0]
+    pair_index = int(as_numpy(state["pair_index"])[0])
+    correction = bool(as_numpy(state["correction"])[0])
 
     if level == "high":
         return encode_observation(
             corners,
             bridge.pairs,
             "physical",
+            pair_index,
+            correction,
         )
 
     if level != "low":
@@ -41,9 +45,10 @@ def policy_observation(bridge, level):
         corners,
         as_numpy(state["tcp_w"])[0],
         as_numpy(state["ik_action_root"])[0],
-        int(as_numpy(state["pair_index"])[0]),
+        pair_index,
         bool(as_numpy(state["grasping"])[0]),
         as_numpy(state["pair_distances_m"])[0],
+        correction,
     )
 
 
@@ -122,8 +127,13 @@ def run_diffusion_episode(
                 )
             )
 
+            skipped = (
+                "correction_skipped" in info
+                and bool(info["correction_skipped"][0])
+            )
+
             log.append({
-                "event": "pick",
+                "event": "correction_skipped" if skipped else "pick",
                 "pair_index": int(bridge.pair_index[0]),
                 "world_pick_xy": pick_xy.tolist(),
                 "initialized": bool(
@@ -175,8 +185,25 @@ def run_diffusion_episode(
 
         new_phase = int(bridge.phase[0].item())
 
-        if phase == bridge.CARRY and new_phase != bridge.CARRY:
-            # Discard remaining actions immediately after release/failure.
+        retried = (
+            "grasp_retry" in info
+            and bool(info["grasp_retry"][0])
+        )
+
+        if "lift_failed" in info and bool(info["lift_failed"][0]):
+            log.append({
+                "event": "lift_failure",
+                "retried": retried,
+                "reward": float(reward[0]),
+                "total_grasp_retries": int(
+                    info["total_grasp_retries"][0]
+                ),
+            })
+
+        if phase == bridge.CARRY and (
+            new_phase != bridge.CARRY or retried
+        ):
+            # Discard queued actions after release, failure or regrasp.
             agent.reset()
 
         if (

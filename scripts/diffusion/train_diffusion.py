@@ -1,4 +1,4 @@
-﻿"""Train the independent low-level Diffusion Policy."""
+"""Train the independent low-level Diffusion Policy."""
 
 from __future__ import annotations
 
@@ -278,7 +278,7 @@ def train(
     torch.manual_seed(seed)
 
     model = DiffusionPolicy(
-        obs_dim=28,
+        obs_dim=29,
         action_dim=8,
         obs_horizon=obs_horizon,
         pred_horizon=pred_horizon,

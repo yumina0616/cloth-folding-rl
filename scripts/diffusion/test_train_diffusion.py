@@ -1,4 +1,4 @@
-﻿import numpy as np
+import numpy as np
 import pytest
 import torch
 
@@ -72,7 +72,7 @@ def test_training_smoke_and_checkpoint(tmp_path):
     )
 
     assert checkpoint["action_horizon"] == 2
-    assert checkpoint["config"]["obs_dim"] == 28
+    assert checkpoint["config"]["obs_dim"] == 29
     assert checkpoint["config"]["action_dim"] == 8
 
     assert all(

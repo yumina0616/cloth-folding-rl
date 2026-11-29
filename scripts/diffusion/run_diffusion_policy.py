@@ -1,4 +1,4 @@
-﻿"""Evaluate high-level BC and low-level Diffusion in Isaac Lab."""
+"""Evaluate high-level BC and low-level Diffusion in Isaac Lab."""
 
 from __future__ import annotations
 
@@ -108,6 +108,7 @@ def main():
         or args.max_iterations < 1
         or args.settle_seconds < 0
         or args.final_settle_seconds < 0
+        or args.terminal_settle_seconds < 0
         or args.max_corrections < 0
         or args.success_distance <= 0
     ):
@@ -345,6 +346,7 @@ def main():
                     success_threshold=args.success_distance,
                     settle_seconds=args.settle_seconds,
                     final_settle_seconds=args.final_settle_seconds,
+                    terminal_settle_seconds=args.terminal_settle_seconds,
                     max_corrections=args.max_corrections,
                     retreat_after_release=True,
                     max_low_steps=args.max_low_steps,

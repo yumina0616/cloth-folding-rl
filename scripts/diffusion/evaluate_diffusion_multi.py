@@ -1,4 +1,4 @@
-﻿"""Compare BC, PPO and low-level Diffusion on matched seeds."""
+"""Compare BC, PPO and low-level Diffusion on matched seeds."""
 
 import argparse
 import json
@@ -59,6 +59,7 @@ def build_diffusion_command(args, seed, result_path):
         "--settle_seconds", "0.5",
         "--max_corrections", str(args.max_corrections),
         "--final_settle_seconds", str(args.final_settle_seconds),
+        "--terminal_settle_seconds", str(args.terminal_settle_seconds),
         "--viz", "none",
         "presets=isaacsim_physx",
     ]
@@ -228,6 +229,12 @@ def main():
 
     parser.add_argument(
         "--final_settle_seconds",
+        type=float,
+        default=3.0,
+    )
+
+    parser.add_argument(
+        "--terminal_settle_seconds",
         type=float,
         default=3.0,
     )

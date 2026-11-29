@@ -1,4 +1,4 @@
-﻿from types import SimpleNamespace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,7 +11,7 @@ from scripts.diffusion.diffusion_dataset import (
 
 
 def make_episode():
-    obs = np.zeros((9, 28), dtype=np.float32)
+    obs = np.zeros((9, 29), dtype=np.float32)
     obs[:, 0] = np.arange(9)
 
     actions = np.zeros((9, 8), dtype=np.float32)
@@ -34,8 +34,8 @@ def make_dataset(episodes=None):
         episodes,
         np.full(8, -1, dtype=np.float32),
         np.full(8, 1, dtype=np.float32),
-        np.zeros(28, dtype=np.float32),
-        np.ones(28, dtype=np.float32),
+        np.zeros(29, dtype=np.float32),
+        np.ones(29, dtype=np.float32),
         obs_horizon=2,
         pred_horizon=4,
         action_horizon=2,
@@ -48,7 +48,7 @@ def test_sequence_shapes():
 
     sample = dataset[0]
 
-    assert sample["obs"].shape == (2, 28)
+    assert sample["obs"].shape == (2, 29)
     assert sample["actions"].shape == (4, 8)
     assert sample["mask"].shape == (4,)
 
@@ -133,8 +133,8 @@ def test_observation_statistics():
         [make_episode()]
     )
 
-    assert mean.shape == (28,)
-    assert std.shape == (28,)
+    assert mean.shape == (29,)
+    assert std.shape == (29,)
     assert mean[0] == pytest.approx(4.0)
     assert np.all(std > 0)
 

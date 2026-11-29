@@ -1,4 +1,4 @@
-﻿import json
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +24,7 @@ def make_args(tmp_path):
         max_iterations=20000,
         max_corrections=2,
         final_settle_seconds=3.0,
+        terminal_settle_seconds=3.0,
     )
 
 

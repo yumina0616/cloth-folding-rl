@@ -1,4 +1,4 @@
-﻿"""State-conditioned DDPM for low-level cloth folding."""
+"""State-conditioned DDPM for low-level cloth folding."""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ class ConditionalNoisePredictor(nn.Module):
 
     def __init__(
         self,
-        obs_dim=28,
+        obs_dim=29,
         action_dim=8,
         obs_horizon=2,
         pred_horizon=16,
@@ -217,7 +217,7 @@ class DiffusionPolicy(nn.Module):
 
     def __init__(
         self,
-        obs_dim=28,
+        obs_dim=29,
         action_dim=8,
         obs_horizon=2,
         pred_horizon=16,

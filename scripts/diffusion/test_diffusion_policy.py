@@ -1,4 +1,4 @@
-﻿import torch
+import torch
 import pytest
 
 from scripts.diffusion.diffusion_policy import (
@@ -9,7 +9,7 @@ from scripts.diffusion.diffusion_policy import (
 
 def make_policy():
     return DiffusionPolicy(
-        obs_dim=28,
+        obs_dim=29,
         action_dim=8,
         obs_horizon=2,
         pred_horizon=16,
@@ -20,7 +20,7 @@ def make_policy():
 
 
 def make_batch():
-    obs = torch.randn(4, 2, 28)
+    obs = torch.randn(4, 2, 29)
     actions = torch.rand(4, 16, 8) * 2 - 1
     mask = torch.ones(4, 16)
 
@@ -171,7 +171,7 @@ def test_sample_shape_and_bounds():
     policy = make_policy()
     policy.eval()
 
-    obs = torch.randn(2, 2, 28)
+    obs = torch.randn(2, 2, 29)
 
     actions = policy.sample(obs)
 
@@ -185,7 +185,7 @@ def test_seeded_sampling():
     policy = make_policy()
     policy.eval()
 
-    obs = torch.randn(1, 2, 28)
+    obs = torch.randn(1, 2, 29)
 
     first = policy.sample(
         obs,
@@ -227,7 +227,7 @@ def test_checkpoint_round_trip(tmp_path):
 
     restored.eval()
 
-    obs = torch.randn(1, 2, 28)
+    obs = torch.randn(1, 2, 29)
 
     first = policy.sample(
         obs,

@@ -1,4 +1,4 @@
-﻿import numpy as np
+import numpy as np
 import pytest
 import torch
 
@@ -8,7 +8,7 @@ from scripts.diffusion.diffusion_policy import DiffusionPolicy
 
 class FakePolicy(torch.nn.Module):
 
-    obs_dim = 28
+    obs_dim = 29
     action_dim = 8
     obs_horizon = 2
     pred_horizon = 4
@@ -40,8 +40,8 @@ class FakePolicy(torch.nn.Module):
 
 def normalization():
     return {
-        "obs_mean": [0.0] * 28,
-        "obs_std": [1.0] * 28,
+        "obs_mean": [0.0] * 29,
+        "obs_std": [1.0] * 29,
         "action_low": [-1.0] * 8,
         "action_high": [1.0] * 8,
     }
@@ -57,7 +57,7 @@ def make_agent():
 
 def test_action_chunk_execution():
     agent = make_agent()
-    obs = np.zeros(28, dtype=np.float32)
+    obs = np.zeros(29, dtype=np.float32)
 
     first = agent.predict(obs)
     second = agent.predict(obs)
@@ -76,12 +76,12 @@ def test_action_chunk_execution():
 def test_first_observation_padding():
     agent = make_agent()
 
-    obs = np.ones(28, dtype=np.float32)
+    obs = np.ones(29, dtype=np.float32)
     agent.predict(obs)
 
     history = agent.model.calls[0]
 
-    assert history.shape == (1, 2, 28)
+    assert history.shape == (1, 2, 29)
 
     torch.testing.assert_close(
         history[0, 0],
@@ -94,7 +94,7 @@ def test_history_updated_every_step():
 
     for i in range(3):
         agent.predict(
-            np.full(28, i, dtype=np.float32)
+            np.full(29, i, dtype=np.float32)
         )
 
     history = agent.model.calls[-1]
@@ -109,7 +109,7 @@ def test_reset_discards_previous_pick():
     agent = make_agent()
 
     agent.predict(
-        np.zeros(28, dtype=np.float32)
+        np.zeros(29, dtype=np.float32)
     )
 
     assert agent.remaining_actions == 1
@@ -120,12 +120,12 @@ def test_reset_discards_previous_pick():
     assert len(agent.observations) == 0
 
     agent.predict(
-        np.full(28, 10, dtype=np.float32)
+        np.full(29, 10, dtype=np.float32)
     )
 
     torch.testing.assert_close(
         agent.model.calls[-1],
-        torch.full((1, 2, 28), 10.0),
+        torch.full((1, 2, 29), 10.0),
     )
 
 
@@ -133,7 +133,7 @@ def test_decoded_command():
     agent = make_agent()
 
     command = agent.predict_command(
-        np.zeros(28, dtype=np.float32)
+        np.zeros(29, dtype=np.float32)
     )
 
     assert command.shape == (8,)
@@ -154,14 +154,14 @@ def test_invalid_observation():
 
     with pytest.raises(ValueError):
         agent.predict(
-            np.full(28, np.nan)
+            np.full(29, np.nan)
         )
 
 
 def test_observation_normalization():
     norm = normalization()
-    norm["obs_mean"] = [2.0] * 28
-    norm["obs_std"] = [2.0] * 28
+    norm["obs_mean"] = [2.0] * 29
+    norm["obs_std"] = [2.0] * 29
 
     agent = DiffusionAgent(
         FakePolicy(),
@@ -170,12 +170,12 @@ def test_observation_normalization():
     )
 
     agent.predict(
-        np.full(28, 6, dtype=np.float32)
+        np.full(29, 6, dtype=np.float32)
     )
 
     torch.testing.assert_close(
         agent.model.calls[0],
-        torch.full((1, 2, 28), 2.0),
+        torch.full((1, 2, 29), 2.0),
     )
 
 
@@ -208,7 +208,7 @@ def test_checkpoint_loading(tmp_path):
     )
 
     action = agent.predict(
-        np.zeros(28, dtype=np.float32)
+        np.zeros(29, dtype=np.float32)
     )
 
     assert action.shape == (8,)
