@@ -77,6 +77,7 @@ class HybridPPOBridge:
         )
         self.grasp_retry_count = torch.zeros_like(self.low_steps)
         self.total_grasp_retries = torch.zeros_like(self.low_steps)
+        self.slip_penalized = torch.zeros_like(self.invalid)
 
         self.prev_corners = self.ex.corners().clone()
 
@@ -149,6 +150,7 @@ class HybridPPOBridge:
 
         self.correction_count -= skipped.long()
         self.low_steps = torch.where(active, 0, self.low_steps)
+        self.slip_penalized &= ~active
         attempts = info.get("attempts", ok.long())
         retry_count = (attempts - 1).clamp_min(0)
 
@@ -199,7 +201,6 @@ class HybridPPOBridge:
                 & status["released"]
                 & status["lift_verified"]
                 & ~status["dropped"]
-                & ~status["slipped"]
                 & (self.low_steps + 1 < self.max_low_steps)
             )
             if bool(retreat_mask.any()):
@@ -207,7 +208,12 @@ class HybridPPOBridge:
         after = self.ex.corners().clone()
         self.low_steps += active.long()
         released = active & status["released"]
-        failure = active & (status["dropped"] | status["slipped"])
+        # Penalize the first slip in each grasp without terminating.
+        slip_event = active & status["slipped"] & ~self.slip_penalized
+        self.slip_penalized |= slip_event
+
+        # Dropping remains a terminal failure.
+        failure = active & status["dropped"]
         timeout = active & (self.low_steps >= self.max_low_steps)
 
 
@@ -317,7 +323,7 @@ class HybridPPOBridge:
         # Final success bonus only once, on completion; no false repeated bonus.
         reward = fold_reward(
             before, after, self.pairs, success,
-            failure,
+            failure | slip_event,
         )
         reward = torch.where(
             active | completed | terminal_completed,
@@ -333,6 +339,7 @@ class HybridPPOBridge:
             "fold_success": success, "invalid": self.invalid.clone(),
             "timeout": timeout, "pair_index": self.pair_index.clone(),
             "status": status,
+            "slip_event": slip_event.clone(),
             "correction_required": correction_required,
             "correction_count": self.correction_count.clone(),
             "initial_pairs_completed": self.initial_pairs_completed.clone(),

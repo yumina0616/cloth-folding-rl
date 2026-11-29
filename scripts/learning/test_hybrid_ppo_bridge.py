@@ -636,3 +636,98 @@ def test_drop_after_verified_lift_ends_episode():
     assert b.total_grasp_retries.item() == 0
 
     assert reward.item() < 0
+
+
+def test_slip_penalty_without_termination():
+
+    ex, b = make_bridge()
+    b.begin_pick(torch.zeros((2, 2)))
+
+    ex.next_slip[0] = True
+
+    _, reward, done, info = b.step_low_level(valid_action(ex))
+
+    assert not done.any()
+    assert not b.invalid.any()
+    assert (b.phase == b.CARRY).all()
+
+    assert info["slip_event"][0]
+    assert not info["slip_event"][1]
+
+    torch.testing.assert_close(
+        reward[0] - reward[1],
+        torch.tensor(mdp.DROP_PENALTY),
+    )
+
+    _, reward, done, info = b.step_low_level(valid_action(ex))
+
+    assert not done.any()
+    assert not info["slip_event"].any()
+
+    torch.testing.assert_close(reward[0], reward[1])
+
+
+def test_slip_allows_successful_fold_and_retreat():
+
+    ex = MockExecutor(n=1)
+
+    b = HybridPPOBridge(
+        ex,
+        [(0, 1), (2, 3)],
+        settle_seconds=0.5,
+        max_low_steps=20,
+        retreat_after_release=True,
+    )
+
+    for pair in range(2):
+
+        b.begin_pick(torch.zeros((1, 2)))
+
+        ex.next_slip[:] = True
+
+        _, reward, done, info = b.step_low_level(valid_action(ex))
+
+        assert info["slip_event"].all()
+        assert not done.any()
+        assert not b.invalid.any()
+
+        src, dst = b.pairs[pair]
+        ex.corners_tensor[:, dst] = ex.corners_tensor[:, src]
+
+        ex.next_release[:] = True
+        _, reward, done, info = b.step_low_level(valid_action(ex))
+
+        ex.next_release[:] = False
+        ex.next_slip[:] = False
+
+        for _ in range(10):
+            if int(b.phase[0]) != b.SETTLE:
+                break
+
+            _, reward, done, info = b.step_low_level(valid_action(ex))
+
+    assert int(b.phase[0]) == b.DONE
+    assert not b.invalid.any()
+    assert info["fold_success"].all()
+    assert ex.retreat_calls == 2
+
+
+def test_drop_after_slip_remains_terminal():
+
+    ex, b = make_bridge()
+    b.begin_pick(torch.zeros((2, 2)))
+
+    ex.next_slip[0] = True
+    b.step_low_level(valid_action(ex))
+
+    ex.next_drop[0] = True
+
+    _, reward, done, info = b.step_low_level(valid_action(ex))
+
+    assert done[0]
+    assert b.invalid[0]
+
+    assert not done[1]
+    assert not b.invalid[1]
+
+    assert reward[0] < reward[1]
