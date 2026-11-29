@@ -347,8 +347,9 @@ Diffusion 실행 코드의 환경 설정도 동일하게 동기화해야 한다.
 - Additional terminal settling: 3 seconds.
 - Matched evaluation conditions across BC, PPO and Diffusion.
 
-All 119 local tests passed (66 common BC/PPO + 53 Diffusion).
-Tests cover scripted grasp handoff and shared dataset filtering.
+All 123 local tests passed (69 common BC/PPO + 54 Diffusion).
+Tests cover scripted grasp handoff, shared dataset filtering,
+non-terminal slippage penalties and continued policy execution.
 Actual physical behavior and folding performance in Isaac Sim
 still require validation.
 
@@ -367,3 +368,17 @@ during dataset loading without modifying the original data.
 
 The observation and action dimensions remain unchanged.
 Low-level policies must be retrained for the new execution boundary.
+
+### Slippage and Drop Handling
+
+- Measure the grasp offset after scripted grasp verification.
+- Penalize the first detected slip in each grasp with -5.0.
+- Do not terminate or invalidate an episode due to slippage alone.
+- Do not repeatedly penalize a persistent slip flag.
+- Allow normal carry, release, retreat and fold success after slipping.
+- Cloth dropping remains a terminal failure with a -5.0 penalty.
+- Record slip events in BC/PPO and Diffusion rollout logs.
+- Apply the same reward and termination rules across all three methods.
+
+Physical environment parameters and observation/action dimensions
+remain unchanged.

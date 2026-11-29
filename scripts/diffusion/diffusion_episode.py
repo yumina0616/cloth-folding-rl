@@ -194,6 +194,16 @@ def run_diffusion_episode(
 
         total_reward += float(reward[0])
 
+        if "slip_event" in info and bool(info["slip_event"][0]):
+            log.append({
+                "event": "slip",
+                "slipped": True,
+                "pair_index": int(info["pair_index"][0]),
+                "low_steps": int(bridge.low_steps[0]),
+                "reward": float(reward[0]),
+                "invalid": bool(info["invalid"][0]),
+            })
+
         new_phase = int(bridge.phase[0].item())
 
         if phase == bridge.CARRY and new_phase != bridge.CARRY:

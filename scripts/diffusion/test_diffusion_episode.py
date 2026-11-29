@@ -480,3 +480,67 @@ def test_skipped_correction_does_not_generate_actions():
         and not event["initialized"]
         for event in result["transitions"]
     )
+
+
+class SlipFakeBridge(FakeBridge):
+
+    def step_low_level(self, action):
+
+        if self.phase[0] == self.CARRY and self.carry_calls == 0:
+
+            self.carry_calls += 1
+            self.low_steps += 1
+
+            return (
+                self.observation(),
+                torch.tensor([-5.01]),
+                torch.tensor([False]),
+                {
+                    "phase": self.phase.clone(),
+                    "pair_index": self.pair_index.clone(),
+                    "slip_event": torch.tensor([True]),
+                    "released": torch.tensor([False]),
+                    "fold_success": torch.tensor([False]),
+                    "invalid": torch.tensor([False]),
+                    "timeout": torch.tensor([False]),
+                    "status": {
+                        "dropped": torch.tensor([False]),
+                        "slipped": torch.tensor([True]),
+                        "lift_verified": torch.tensor([True]),
+                    },
+                },
+            )
+
+        return super().step_low_level(action)
+
+
+def test_slip_does_not_terminate_diffusion():
+
+    bridge = SlipFakeBridge()
+    high = FakeHighPolicy()
+    agent = FakeDiffusionAgent()
+
+    result = run_diffusion_episode(
+        bridge, high, agent,
+        max_iterations=20,
+    )
+
+    assert result["completed"]
+    assert result["success"]
+    assert not result["invalid"]
+
+    assert high.calls == 2
+    assert agent.calls == 3
+
+    assert result["total_low_steps"] == 3
+    assert result["diffusion_plans"] == 2
+
+    slips = [
+        event for event in result["transitions"]
+        if event["event"] == "slip"
+    ]
+
+    assert len(slips) == 1
+    assert slips[0]["slipped"]
+    assert not slips[0]["invalid"]
+    assert slips[0]["reward"] == pytest.approx(-5.01)
