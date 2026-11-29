@@ -47,7 +47,11 @@ for folder in (ROOT, ROOT / "scripts" / "grasp", ROOT / "scripts" / "corner_trac
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from rectangular_fold_geometry import cloth_yaw_from_corners
+from rectangular_fold_geometry import (
+    cloth_yaw_from_corners,
+    edge_reference_vertices,
+    layer_jaw_yaw,
+)
 from cloth_corner_tracker import detect_corner_vertex_indices  # noqa: E402
 from physical_picker import as_tensor, create_picker, pinch_vertex  # noqa: E402
 
@@ -185,6 +189,7 @@ class BatchedFoldExecutor:
         self.held_vertex = torch.full((n,), -1, dtype=torch.long, device=self.device)
         self.check_rise = torch.zeros(n, device=self.device)      # how much the grasp check lifted the corner
         self.corner_indices = None   # (N, 4) mesh vertex of each corner, found on the flat cloth
+        self.edge_indices = None
         self.pinch_indices = None    # (N, 4) physical: vertex just inside each corner where the fingers close
         # Transport monitoring (physical), updated every physics step while carrying
         self._carrying = torch.zeros(n, dtype=torch.bool, device=self.device)
@@ -217,10 +222,16 @@ class BatchedFoldExecutor:
         self.grasp_quat_w = self.action.new_tensor(DOWN_QUAT).repeat(self.num_envs, 1)
         if self.physical:
             pinch = []
+            edge_refs = []
             for i in range(self.num_envs):
                 flat_xy = nodes[i, :, :2].clone()
                 center_xy = nodes[i, self.corner_indices[i], :2].mean(dim=0)
                 yaw = cloth_yaw_from_corners(nodes[i, self.corner_indices[i]])
+                edge_refs.append([
+                    edge_reference_vertices(
+                        flat_xy, int(v), center_xy, yaw)
+                    for v in self.corner_indices[i].tolist()
+                ])
                 angle = self.action.new_tensor([yaw])
                 zero = torch.zeros_like(angle)
                 turn = quat_from_euler_xyz(zero, zero, angle)
@@ -232,6 +243,8 @@ class BatchedFoldExecutor:
                                            axes_yaw=yaw)
                               for v in self.corner_indices[i].tolist()])
             self.pinch_indices = torch.tensor(pinch, dtype=torch.long, device=self.device)
+            self.edge_indices = torch.tensor(
+                edge_refs, dtype=torch.long, device=self.device)
         return self.corner_indices
 
     def corners(self):
@@ -368,6 +381,25 @@ class BatchedFoldExecutor:
         self.dropped |= dropped_now
         self._carrying &= ~dropped_now
 
+    def retreat_after_release(self, active):
+        """Scripted retreat after a policy-controlled release."""
+        mask = self._mask(active)
+
+        if not bool(mask.any()):
+            return
+
+        if bool((mask & ~self.policy_released).any()):
+            raise RuntimeError("Retreat requires a released grasp")
+
+        # Allow the fingers to open before lifting the hand.
+        self.hold(max(60, math.ceil(1.0 / self.base.physics_dt)))
+
+        retreat = self.tcp().clone()
+        retreat[:, 2] += 0.10
+
+        speed = self.free_speed if self.physical else 1.0
+        self.move(retreat, max(1, round(180 / speed)), mask)
+
     def finish_policy_place(self, pairs, active=None, settle_seconds=1.0,
                             success_threshold=0.02):
         """Wait after policy release, then assess the current cloth fold.
@@ -445,7 +477,35 @@ class BatchedFoldExecutor:
         return as_tensor(self.robot.data.joint_pos)[:, finger_ids].sum(dim=-1)
 
     # ---------- one decision ----------
-    def grasp_corner(self, source, active=None, pick_xy=None, policy_controls_lift=False):
+    def correction_grasp_quat(self, source, correction):
+        quat = self.grasp_quat_w.clone()
+
+        if not self.physical or self.edge_indices is None:
+            return quat
+
+        nodes = self.nodes()
+
+        for i in torch.where(correction)[0].tolist():
+            src = int(source[i])
+            corner = int(self.corner_indices[i, src])
+            ex, ey = self.edge_indices[i, src].tolist()
+
+            yaw = layer_jaw_yaw(
+                nodes[i, corner, :2],
+                nodes[i, ex, :2],
+                nodes[i, ey, :2],
+            )
+
+            angle = self.action.new_tensor([yaw])
+            zero = torch.zeros_like(angle)
+            turn = quat_from_euler_xyz(zero, zero, angle)
+            down = self.action.new_tensor(DOWN_QUAT).reshape(1, 4)
+            quat[i] = quat_mul(turn, down)[0]
+
+        return quat
+
+    def grasp_corner(self, source, active=None, pick_xy=None,
+                     policy_controls_lift=False, correction=None):
         """Pick corner number source (N,) in active environments.
 
         Returns ok (N,) bool and info {"attempts": (N,), "rise_m": (N,), "corner_tcp_m": (N,)}.
@@ -465,6 +525,13 @@ class BatchedFoldExecutor:
         source = torch.as_tensor(source, device=self.device, dtype=torch.long)
         if source.shape != (self.num_envs,) or bool(((source < 0) | (source > 3)).any()):
             raise ValueError(f"source must be a ({self.num_envs},) tensor with corner indices 0..3")
+        if correction is None:
+            correction = torch.zeros_like(active)
+        else:
+            correction = self._mask(correction) & active
+
+        approach_quat = self.correction_grasp_quat(source, correction)
+
         if pick_xy is not None:
             policy_target, policy_vertex_ids = self.policy_grasp_target(pick_xy)
         else:
@@ -486,7 +553,7 @@ class BatchedFoldExecutor:
             speed = self.free_speed if self.physical else 1.0
             self.move(safe, max(1, round(120 / speed)), trying)
             self.move(above, max(1, round(240 / speed)), trying,
-                      goal_quat_w=self.grasp_quat_w)
+                      goal_quat_w=approach_quat)
             touch = self.grasp_target(source) if policy_target is None else policy_target.clone()
             # Physical: fingertips on the cloth (the table stops them). Virtual: 1.5 cm above the corner.
             touch[:, 2] += -self.press_depth if self.physical else TOUCH_HEIGHT

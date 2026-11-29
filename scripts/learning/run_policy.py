@@ -160,10 +160,12 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
     final_distances = pair_distances(corners, bridge.pairs)[0]
     return {
         "completed": int(bridge.phase[0]) == bridge.DONE,
+        "correction_count": int(bridge.correction_count[0]),
         "invalid": bool(bridge.invalid[0]),
         "pair_distances_m": _as_numpy(final_distances).tolist(),
         "success": bool((final_distances <= bridge.threshold).all() and not bool(bridge.invalid[0])
-                        and int(bridge.pair_index[0]) == 1),
+                        and int(bridge.initial_pairs_completed[0]) == 2
+                        and int(bridge.phase[0]) == bridge.DONE),
         "transitions": log,
     }
 
@@ -324,13 +326,15 @@ def build_parser():
     parser.add_argument("--episodes", type=int, default=1)
     parser.add_argument("--max_low_steps", type=int, default=1000)
     parser.add_argument("--max_iterations", type=int, default=5000)
-    parser.add_argument("--settle_seconds", type=float, default=1.0)
-    parser.add_argument("--success_distance", type=float, default=.02)
+    parser.add_argument("--settle_seconds", type=float, default=0.5)
+    parser.add_argument("--final_settle_seconds", type=float, default=3.0)
+    parser.add_argument("--max_corrections", type=int, default=2)
+    parser.add_argument("--success_distance", type=float, default=.05)
     parser.add_argument("--cloth_x", type=float, default=.5)
     parser.add_argument("--cloth_y", type=float, default=-.05)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--pos_jitter", type=float, default=0.0)
-    parser.add_argument("--yaw_jitter", type=float, default=0.0)
+    parser.add_argument("--pos_jitter", type=float, default=0.03)
+    parser.add_argument("--yaw_jitter", type=float, default=30.0)
     parser.add_argument("--cloth_yaw_deg", type=float, default=0.0)
     parser.add_argument("--cloth_size", type=float, default=.30)
     parser.add_argument("--mesh_refinement", type=float, default=32.)
@@ -342,8 +346,8 @@ def build_parser():
     parser.add_argument("--damping", type=float)
     parser.add_argument("--cloth_friction", type=float)
     parser.add_argument("--cloth_static_friction", type=float)
-    parser.add_argument("--table_friction", type=float)
-    parser.add_argument("--table_static_friction", type=float)
+    parser.add_argument("--table_friction", type=float, default=0.8)
+    parser.add_argument("--table_static_friction", type=float, default=0.85)
     parser.add_argument("--table_length", type=float, default=1.5)
     parser.add_argument("--table_width", type=float, default=.9)
     parser.add_argument("--open_width", type=float, default=.04)
@@ -485,6 +489,9 @@ def main():
                 bridge = HybridPPOBridge(executor, pairs,
                                          success_threshold=args.success_distance,
                                          settle_seconds=args.settle_seconds,
+                                         final_settle_seconds=args.final_settle_seconds,
+                                         max_corrections=args.max_corrections,
+                                         retreat_after_release=True,
                                          max_low_steps=args.max_low_steps,
                                          shape_success_fn=shape_success_fn)
                 if args.task == "collect":
@@ -524,7 +531,8 @@ def main():
                     corner_ok = bool(
                         (distances <= args.success_distance).all()
                         and not bool(bridge.invalid[0])
-                        and int(bridge.pair_index[0]) == 1
+                        and int(bridge.initial_pairs_completed[0]) == 2
+                        and int(bridge.phase[0]) == bridge.DONE
                     )
 
                     events = bridge.rollout_events
@@ -539,6 +547,7 @@ def main():
                             for e in events
                         ),
                         "completed": int(bridge.phase[0]) == bridge.DONE,
+                        "correction_count": int(bridge.correction_count[0]),
                         "invalid": bool(bridge.invalid[0]),
                         "corner_success": corner_ok,
                         "shape_success": bool(shape_ok),

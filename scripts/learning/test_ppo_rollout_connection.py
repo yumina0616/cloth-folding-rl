@@ -59,14 +59,25 @@ class FakeBridge:
         return None, {'pick_initialized': torch.tensor([True])}
 
     def step_low_level(self, action):
+        info = {
+            "status": {
+                "slipped": torch.tensor([False]),
+                "dropped": torch.tensor([False]),
+                "lift_verified": torch.tensor([True]),
+            },
+            "timeout": torch.tensor([False]),
+            "released": torch.tensor([self.phase[0] == self.CARRY]),
+            "invalid": torch.tensor([False]),
+        }
+
         if self.phase[0] == self.CARRY:
             self.low_ticks += 1
             self.phase[0] = self.SETTLE
-            return None, torch.tensor([2.0]), None, {}
+            return None, torch.tensor([2.0]), None, info
         if self.phase[0] == self.SETTLE:
             self.phase[0] = self.PICK if self.pair_index[0] == 0 else self.DONE
             self.pair_index[0] = 1
-            return None, torch.tensor([3.0]), None, {}
+            return None, torch.tensor([3.0]), None, info
         raise AssertionError('unexpected phase')
 
 
@@ -111,3 +122,79 @@ def test_failed_pick_without_low_samples_is_not_updated(monkeypatch):
     with pytest.raises(RuntimeError, match='No low-level samples'):
         fn(FakeBridge(failed=True), FakeModel(2), FakeModel(8), 'physical',
            (np.zeros(8), np.ones(8)), max_iterations=12)
+
+
+class CorrectionFakeBridge(FakeBridge):
+    def __init__(self):
+        super().__init__()
+        self.completed_options = 0
+        self.pick_order = []
+
+    def begin_pick(self, xy):
+        self.pick_order.append(int(self.pair_index[0]))
+        return super().begin_pick(xy)
+
+    def step_low_level(self, action):
+        previous_phase = int(self.phase[0])
+        result = super().step_low_level(action)
+
+        if previous_phase == self.SETTLE:
+            self.completed_options += 1
+
+            if self.completed_options == 2:
+                self.phase[0] = self.PICK
+                self.pair_index[0] = 0
+
+            elif self.completed_options == 3:
+                self.phase[0] = self.DONE
+
+        return result
+
+
+def test_correction_rollout(monkeypatch):
+    setup_modules(monkeypatch)
+    fn = load_collector()
+
+    fn.__globals__["policy_observation"] = (
+        lambda b, m, level:
+        np.zeros(30 if level == "high" else 28)
+    )
+
+    fn.__globals__["decode_action"] = (
+        lambda raw: np.array([0.5, 0.1])
+    )
+
+    fn.__globals__["decode_low_action"] = (
+        lambda raw, lo, hi: np.ones(8)
+    )
+
+    bridge = CorrectionFakeBridge()
+
+    high, low = fn(
+        bridge,
+        FakeModel(2),
+        FakeModel(8),
+        "physical",
+        (np.zeros(8), np.ones(8)),
+        max_iterations=20,
+    )
+
+    assert bridge.pick_order == [0, 1, 0]
+
+    assert len(high) == 1
+    assert len(high[0]) == 3
+    assert len(low) == 3
+
+    assert [x.done for x in high[0]] == [
+        False, False, True
+    ]
+
+    assert [x.reward for x in high[0]] == [
+        5.0, 5.0, 5.0
+    ]
+
+    assert all(ep[-1].done for ep in low)
+
+    assert [sum(x.reward for x in ep) for ep in low] == [
+        5.0, 5.0, 5.0
+    ]

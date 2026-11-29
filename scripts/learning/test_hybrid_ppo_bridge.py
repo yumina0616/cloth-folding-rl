@@ -47,6 +47,8 @@ class MockExecutor:
         ).repeat(n, 1, 1)
         self.calls = 0
         self.pick_calls = 0
+        self.retreat_calls = 0
+        self.correction_flags = []
         self.next_release = torch.zeros(n, dtype=torch.bool)
         self.next_drop = torch.zeros(n, dtype=torch.bool)
         self.next_slip = torch.zeros(n, dtype=torch.bool)
@@ -61,11 +63,20 @@ class MockExecutor:
     def grasp_target(self, source):
         return self.corners_tensor[torch.arange(self.num_envs), source]
 
-    def grasp_corner(self, source, active=None, pick_xy=None, policy_controls_lift=False):
+    def grasp_corner(self, source, active=None, pick_xy=None,
+                     policy_controls_lift=False, correction=None):
         assert policy_controls_lift and pick_xy.shape == (self.num_envs, 2)
         self.pick_calls += 1
+        self.correction_flags.append(
+            correction is not None and bool(correction.any())
+        )
         self.held_vertex[active] = source[active]
         return active.clone(), {'mock': True}
+
+    def retreat_after_release(self, active):
+        assert bool(active.any())
+        assert bool((self.held_vertex[active] == -1).all())
+        self.retreat_calls += 1
 
     def step_policy_action(self, action, active=None):
         assert torch.allclose(action[:, 3:7].norm(dim=1), torch.ones(self.num_envs))
@@ -148,3 +159,200 @@ def test_success_bonus_on_final_settle_only():
     _, rew2, done, info2 = b.step_low_level(torch.zeros((2, 8)))
     assert done.all() and info2['fold_success'].all()
     assert (rew2 >= 9).all()
+
+
+# Correction-stage tests (no Isaac Sim required).
+
+def make_correction_bridge():
+    ex = MockExecutor(n=1)
+    bridge = HybridPPOBridge(
+        ex, [(0, 1), (2, 3)],
+        settle_seconds=0.5,
+        final_settle_seconds=1.0,
+        max_low_steps=20,
+        max_corrections=2,
+    )
+    return ex, bridge
+
+
+def complete_placement(ex, bridge):
+    assert int(bridge.phase[0]) == bridge.PICK
+    bridge.begin_pick(torch.zeros((1, 2)))
+
+    ex.next_release[:] = True
+    result = bridge.step_low_level(valid_action(ex))
+    ex.next_release[:] = False
+
+    for _ in range(20):
+        if int(bridge.phase[0]) != bridge.SETTLE:
+            return result
+        result = bridge.step_low_level(valid_action(ex))
+
+    raise AssertionError("Settling did not finish")
+
+
+def test_correction_not_needed():
+    ex, b = make_correction_bridge()
+
+    complete_placement(ex, b)
+
+    ex.corners_tensor[:, 1] = ex.corners_tensor[:, 0]
+    ex.corners_tensor[:, 3] = ex.corners_tensor[:, 2]
+
+    _, _, done, info = complete_placement(ex, b)
+
+    assert done.all()
+    assert info["fold_success"].all()
+    assert int(b.correction_count[0]) == 0
+
+
+def test_correct_worst_pair_and_succeed():
+    ex, b = make_correction_bridge()
+
+    complete_placement(ex, b)
+
+    # Pair 1 is folded; pair 0 still has a large error.
+    ex.corners_tensor[:, 3] = ex.corners_tensor[:, 2]
+
+    _, _, done, info = complete_placement(ex, b)
+
+    assert not done.any()
+    assert info["correction_required"].all()
+    assert int(b.pair_index[0]) == 0
+    assert int(b.correction_count[0]) == 1
+
+    ex.corners_tensor[:, 1] = ex.corners_tensor[:, 0]
+
+    _, _, done, info = complete_placement(ex, b)
+
+    assert done.all()
+    assert info["fold_success"].all()
+    assert int(b.initial_pairs_completed[0]) == 2
+    assert int(b.correction_count[0]) == 1
+    assert ex.pick_calls == 3
+
+
+def test_maximum_two_corrections():
+    ex, b = make_correction_bridge()
+
+    complete_placement(ex, b)
+    complete_placement(ex, b)
+
+    assert int(b.correction_count[0]) == 1
+
+    complete_placement(ex, b)
+
+    assert int(b.correction_count[0]) == 2
+
+    _, _, done, info = complete_placement(ex, b)
+
+    assert done.all()
+    assert not info["fold_success"].any()
+    assert int(b.correction_count[0]) == 2
+    assert ex.pick_calls == 4
+
+
+def test_drop_during_correction():
+    ex, b = make_correction_bridge()
+
+    complete_placement(ex, b)
+    complete_placement(ex, b)
+
+    b.begin_pick(torch.zeros((1, 2)))
+    ex.next_drop[:] = True
+
+    _, _, done, info = b.step_low_level(valid_action(ex))
+
+    assert done.all()
+    assert info["invalid"].all()
+    assert not info["fold_success"].any()
+
+
+def test_final_settling_duration():
+    ex, b = make_correction_bridge()
+
+    complete_placement(ex, b)
+    b.begin_pick(torch.zeros((1, 2)))
+
+    ex.corners_tensor[:, 1] = ex.corners_tensor[:, 0]
+    ex.corners_tensor[:, 3] = ex.corners_tensor[:, 2]
+
+    ex.next_release[:] = True
+    _, _, done, _ = b.step_low_level(valid_action(ex))
+    ex.next_release[:] = False
+
+    assert not done.any()
+
+    required = b.settle_steps + b.final_settle_steps
+
+    for _ in range(required - 1):
+        _, _, done, _ = b.step_low_level(valid_action(ex))
+        assert not done.any()
+
+    _, _, done, info = b.step_low_level(valid_action(ex))
+
+    assert done.all()
+    assert info["fold_success"].all()
+
+
+def test_retreat_called_once_after_release():
+    ex = MockExecutor(n=1)
+    b = HybridPPOBridge(
+        ex, [(0, 1), (2, 3)],
+        settle_seconds=1.0,
+        final_settle_seconds=1.0,
+        max_corrections=2,
+        retreat_after_release=True,
+    )
+
+    complete_placement(ex, b)
+    assert ex.retreat_calls == 1
+
+    complete_placement(ex, b)
+    assert ex.retreat_calls == 2
+
+
+def test_no_retreat_on_drop():
+    ex = MockExecutor(n=1)
+    b = HybridPPOBridge(
+        ex, [(0, 1), (2, 3)],
+        retreat_after_release=True,
+    )
+
+    b.begin_pick(torch.zeros((1, 2)))
+    ex.next_drop[:] = True
+
+    _, _, done, info = b.step_low_level(valid_action(ex))
+
+    assert done.all()
+    assert info["invalid"].all()
+    assert ex.retreat_calls == 0
+
+
+def test_correction_flag_forwarded():
+    ex, b = make_correction_bridge()
+
+    complete_placement(ex, b)
+    complete_placement(ex, b)
+    complete_placement(ex, b)
+    complete_placement(ex, b)
+
+    assert ex.correction_flags == [
+        False, False, True, True
+    ]
+
+
+def test_no_retreat_without_verified_lift():
+    ex = MockExecutor(n=1)
+    b = HybridPPOBridge(
+        ex, [(0, 1), (2, 3)],
+        retreat_after_release=True,
+    )
+
+    ex.lift_verified[:] = False
+
+    _, _, done, info = complete_placement(ex, b)
+
+    assert done.all()
+    assert info["invalid"].all()
+    assert ex.retreat_calls == 0

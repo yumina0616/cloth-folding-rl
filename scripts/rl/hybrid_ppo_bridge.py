@@ -25,16 +25,27 @@ class HybridPPOBridge:
 
     def __init__(self, executor, pairs, *, success_threshold=0.02,
                  settle_seconds=1.0, max_low_steps=1000,
-                 shape_success_fn=None):
+                 shape_success_fn=None, final_settle_seconds=0.0,
+                 max_corrections=0, retreat_after_release=False):
         if len(pairs) != 2:
             raise ValueError("Expected exactly two ordered source-destination pairs")
         if success_threshold <= 0 or settle_seconds < 0 or max_low_steps < 1:
             raise ValueError("Invalid threshold, settle duration, or step limit")
+        if not math.isfinite(final_settle_seconds) or final_settle_seconds < 0:
+            raise ValueError("Invalid final settle duration")
+        if not isinstance(max_corrections, int) or max_corrections < 0:
+            raise ValueError("Invalid correction limit")
         self.ex = executor
         self.pairs = [(int(a), int(b)) for a, b in pairs]
         self.n, self.device = executor.num_envs, executor.device
         self.threshold = float(success_threshold)
         self.settle_steps = math.ceil(settle_seconds / executor.base.physics_dt)
+        self.final_settle_steps = math.ceil(
+            final_settle_seconds / executor.base.physics_dt)
+        self.max_corrections = max_corrections
+        self.retreat_after_release = retreat_after_release
+        if retreat_after_release and self.n != 1:
+            raise ValueError("Scripted retreat currently requires one environment")
         self.max_low_steps = max_low_steps
         self.shape_success_fn = shape_success_fn
         self.reset_tracking()
@@ -49,6 +60,10 @@ class HybridPPOBridge:
         self.low_steps = torch.zeros(self.n, device=self.device, dtype=torch.long)
         self.wait_steps = torch.zeros(self.n, device=self.device, dtype=torch.long)
         self.invalid = torch.zeros(self.n, device=self.device, dtype=torch.bool)
+        self.initial_pairs_completed = torch.zeros(
+            self.n, device=self.device, dtype=torch.long)
+        self.correction_count = torch.zeros(
+            self.n, device=self.device, dtype=torch.long)
         self.prev_corners = self.ex.corners().clone()
 
     def observation(self):
@@ -89,7 +104,14 @@ class HybridPPOBridge:
         if bool((~active).any()):
             fallback = self.ex.grasp_target(source)[:, :2]
             xy[~active] = fallback[~active]
-        ok, info = self.ex.grasp_corner(source, active=active, pick_xy=xy, policy_controls_lift=True)
+        correction = active & (self.correction_count > 0)
+        kwargs = {"active": active, "pick_xy": xy,
+                  "policy_controls_lift": True}
+
+        if bool(correction.any()):
+            kwargs["correction"] = correction
+
+        ok, info = self.ex.grasp_corner(source, **kwargs)
         self.invalid |= active & ~ok
         self.phase = torch.where(active & ok, self.CARRY, self.phase)
         self.phase = torch.where(active & ~ok, self.DONE, self.phase)
@@ -119,6 +141,18 @@ class HybridPPOBridge:
                 raise ValueError(f"Expected action shape {tuple(command.shape)}")
             command[active] = incoming[active]
         status = self.ex.step_policy_action(command, active=active)
+
+        if self.retreat_after_release:
+            retreat_mask = (
+                active
+                & status["released"]
+                & status["lift_verified"]
+                & ~status["dropped"]
+                & ~status["slipped"]
+                & (self.low_steps + 1 < self.max_low_steps)
+            )
+            if bool(retreat_mask.any()):
+                self.ex.retreat_after_release(retreat_mask)
         after = self.ex.corners().clone()
         self.low_steps += active.long()
         released = active & status["released"]
@@ -131,22 +165,65 @@ class HybridPPOBridge:
         self.invalid |= failure | timeout
 
         settling = self.phase == self.SETTLE
-        self.wait_steps += settling.long()
-        completed = settling & (self.wait_steps >= max(1, self.settle_steps))
-        self.invalid |= completed & self.ex.physical & ~status["lift_verified"]
-        # First successfully completed placement -> next pick; second -> episode done.
-        good = completed & ~self.invalid
-        next_pair = good & (self.pair_index == 0)
-        final_pair = good & (self.pair_index == 1)
-        self.pair_index += next_pair.long()
-        self.phase = torch.where(next_pair, self.PICK, self.phase)
-        self.phase = torch.where(final_pair | (completed & self.invalid), self.DONE, self.phase)
+        if self.max_corrections == 0 and self.final_settle_steps == 0:
+            self.wait_steps += settling.long()
+        else:
+            self.wait_steps += (settling & ~released).long()
+        required_steps = torch.where(
+            self.initial_pairs_completed >= 1,
+            max(1, self.settle_steps + self.final_settle_steps),
+            max(1, self.settle_steps),
+        )
 
-        all_pairs_success = fold_success(after, self.pairs, self.threshold)
+        completed = settling & (self.wait_steps >= required_steps)
+
+        self.invalid |= completed & self.ex.physical & ~status["lift_verified"]
+
+        good = completed & ~self.invalid
+
+        # Track completed initial folds independently of pair_index.
+        initial_placement = good & (self.initial_pairs_completed < 2)
+        self.initial_pairs_completed += initial_placement.long()
+
+        next_pair = good & (self.initial_pairs_completed == 1)
+        evaluate = good & (self.initial_pairs_completed >= 2)
+
+        distances = pair_distances(after, self.pairs)
+        all_pairs_success = fold_success(
+            after, self.pairs, self.threshold)
+
+        # Select the worst pair only when the distance criterion fails.
+        correction_required = (
+            evaluate
+            & ~all_pairs_success
+            & torch.isfinite(distances).all(dim=1)
+            & (self.correction_count < self.max_corrections)
+        )
+
+        worst_pair = distances.argmax(dim=1)
+
+        self.pair_index = torch.where(
+            next_pair, 1, self.pair_index)
+        self.pair_index = torch.where(
+            correction_required, worst_pair, self.pair_index)
+
+        self.correction_count += correction_required.long()
+
+        request_pick = next_pair | correction_required
+        final_pair = evaluate & ~correction_required
+
+        self.phase = torch.where(
+            request_pick, self.PICK, self.phase)
+        self.phase = torch.where(
+            final_pair | (completed & self.invalid),
+            self.DONE, self.phase)
+
         success = final_pair & all_pairs_success
+
         if self.shape_success_fn is not None:
             for i in torch.where(success)[0].tolist():
                 success[i] = bool(self.shape_success_fn(i))
+
         # Final success bonus only once, on completion; no false repeated bonus.
         reward = fold_reward(before, after, self.pairs, success, failure)
         reward = torch.where(active | completed, reward, torch.zeros_like(reward))
@@ -158,4 +235,7 @@ class HybridPPOBridge:
             "fold_success": success, "invalid": self.invalid.clone(),
             "timeout": timeout, "pair_index": self.pair_index.clone(),
             "status": status,
+            "correction_required": correction_required,
+            "correction_count": self.correction_count.clone(),
+            "initial_pairs_completed": self.initial_pairs_completed.clone(),
         }
