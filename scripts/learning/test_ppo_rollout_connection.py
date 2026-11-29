@@ -318,41 +318,27 @@ def test_skipped_correction_has_no_low_level_samples(monkeypatch):
     assert len(failed_picks) == 0
 
 
-class RetryFakeBridge(FakeBridge):
+class ScriptedRetryFakeBridge(FakeBridge):
 
     def __init__(self):
         super().__init__()
-        self.retried = False
         self.pick_calls = 0
 
     def begin_pick(self, xy):
         self.pick_calls += 1
-        return super().begin_pick(xy)
 
-    def step_low_level(self, action):
+        obs, info = super().begin_pick(xy)
 
-        if self.phase[0] == self.CARRY and not self.retried:
+        attempts = 2 if self.pick_calls == 1 else 1
 
-            self.retried = True
-            self.low_ticks += 1
+        info["grasp_attempts"] = torch.tensor([attempts])
+        info["grasp_retry_count"] = torch.tensor([attempts - 1])
+        info["grasp_verified"] = torch.tensor([True])
 
-            return None, torch.tensor([-1.0]), None, {
-                "grasp_retry": torch.tensor([True]),
-                "lift_failed": torch.tensor([True]),
-                "status": {
-                    "slipped": torch.tensor([False]),
-                    "dropped": torch.tensor([False]),
-                    "lift_verified": torch.tensor([False]),
-                },
-                "timeout": torch.tensor([False]),
-                "released": torch.tensor([False]),
-                "invalid": torch.tensor([False]),
-            }
-
-        return super().step_low_level(action)
+        return obs, info
 
 
-def test_retry_splits_low_trajectory_not_high_option(monkeypatch):
+def test_scripted_retry_creates_no_extra_low_trajectory(monkeypatch):
 
     setup_modules(monkeypatch)
 
@@ -371,7 +357,7 @@ def test_retry_splits_low_trajectory_not_high_option(monkeypatch):
         lambda raw, lo, hi: np.ones(8)
     )
 
-    bridge = RetryFakeBridge()
+    bridge = ScriptedRetryFakeBridge()
 
     high, low = fn(
         bridge,
@@ -382,30 +368,29 @@ def test_retry_splits_low_trajectory_not_high_option(monkeypatch):
         max_iterations=20,
     )
 
-    assert bridge.retried
     assert bridge.pick_calls == 2
 
     assert len(high) == 1
     assert len(high[0]) == 2
-    assert len(low) == 3
+    assert len(low) == 2
 
-    assert [x.reward for x in high[0]] == [
-        4.0, 5.0
-    ]
+    assert [x.reward for x in high[0]] == [5.0, 5.0]
 
-    assert [x.done for x in high[0]] == [
-        False, True
-    ]
+    assert [x.done for x in high[0]] == [False, True]
 
     assert [sum(x.reward for x in ep) for ep in low] == [
-        -1.0, 5.0, 5.0
+        5.0, 5.0
     ]
 
     assert all(ep[-1].done for ep in low)
-
     assert sum(len(ep) for ep in low) == bridge.low_ticks
 
-    assert sum(
-        event["event"] == "grasp_retry"
-        for event in bridge.rollout_events
-    ) == 1
+    picks = [
+        event for event in bridge.rollout_events
+        if event["event"] == "pick"
+    ]
+
+    assert len(picks) == 2
+    assert picks[0]["grasp_attempts"] == 2
+    assert picks[0]["grasp_retry_count"] == 1
+    assert picks[1]["grasp_attempts"] == 1

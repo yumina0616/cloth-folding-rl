@@ -70,3 +70,72 @@ def test_legacy_dataset_new_observation_fields(tmp_path):
         ep.low_observations[:, -1],
         [0, 0, 0, 0],
     )
+
+
+def test_scripted_grasp_check_excluded():
+
+    import numpy as np
+
+    from scripts.learning.demonstration_dataset import (
+        is_low_transition,
+    )
+
+    phases = np.array([
+        "close",
+        "carry",
+        "carry",
+        "carry",
+        "carry",
+        "physical_release",
+        "physical_release",
+    ])
+
+    details = np.array([
+        "1_grasp",
+        "1_grasp_check",
+        "1_grasp_check",
+        "1_fold_arc_1",
+        "1_lower",
+        "1_release",
+        "1_release",
+    ])
+
+    valid = [
+        t for t in range(1, len(phases))
+        if is_low_transition(phases, details, t)
+    ]
+
+    assert valid == [3, 4, 5, 6]
+
+    # First learned action uses the final scripted-lift observation.
+    assert details[valid[0] - 1] == "1_grasp_check"
+
+
+def test_scripted_correction_grasp_check_excluded():
+
+    import numpy as np
+
+    from scripts.learning.demonstration_dataset import (
+        is_low_transition,
+    )
+
+    phases = np.array([
+        "carry",
+        "carry",
+        "carry",
+        "physical_release",
+    ])
+
+    details = np.array([
+        "correction_1_grasp_check",
+        "correction_1_grasp_check",
+        "correction_1_fold_arc_1",
+        "correction_1_release",
+    ])
+
+    valid = [
+        t for t in range(1, len(phases))
+        if is_low_transition(phases, details, t)
+    ]
+
+    assert valid == [2, 3]
