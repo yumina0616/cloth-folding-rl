@@ -366,3 +366,63 @@ def test_load_multiple_demos(tmp_path):
     assert len(episodes) == 1
     assert len(rejected) == 1
     assert "overlapping" in rejected[0]["reason"]
+
+
+def test_scripted_lift_filter_matches_bc(tmp_path):
+
+    folder = make_demo_episode(tmp_path)
+
+    original = load_episode(folder)
+
+    with np.load(folder / "low_level.npz") as log:
+        assert len(log["phase"]) == 6
+
+    details = np.array([
+        "1_grasp_check",
+        "1_grasp_check",
+        "1_release",
+        "2_grasp_check",
+        "2_fold_arc_1",
+        "2_release",
+    ])
+
+    np.save(
+        folder / "low_level_phase_detail.npy",
+        details,
+    )
+
+    bc = load_episode(folder)
+    diffusion = load_diffusion_episode(folder)
+
+    assert len(original.low_actions) == 4
+    assert len(bc.low_actions) == 3
+
+    np.testing.assert_array_equal(
+        bc.low_actions,
+        original.low_actions[[1, 2, 3]],
+    )
+
+    np.testing.assert_array_equal(
+        bc.low_observations,
+        original.low_observations[[1, 2, 3]],
+    )
+
+    np.testing.assert_array_equal(
+        bc.high_observations,
+        original.high_observations,
+    )
+
+    np.testing.assert_array_equal(
+        diffusion.low_observations,
+        bc.low_observations,
+    )
+
+    np.testing.assert_array_equal(
+        diffusion.low_actions,
+        bc.low_actions,
+    )
+
+    assert diffusion.low_segments == (
+        (0, 1),
+        (1, 3),
+    )

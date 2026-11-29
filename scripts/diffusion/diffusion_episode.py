@@ -139,6 +139,17 @@ def run_diffusion_episode(
                 "initialized": bool(
                     info["pick_initialized"][0]
                 ),
+                "grasp_verified": bool(info.get(
+                    "grasp_verified", info["pick_initialized"]
+                )[0]),
+                "grasp_attempts": int(info.get(
+                    "grasp_attempts", info["pick_initialized"].long()
+                )[0]),
+                "grasp_retry_count": int(info.get(
+                    "grasp_retry_count", torch.zeros_like(
+                        info["pick_initialized"], dtype=torch.long
+                    )
+                )[0]),
             })
 
             continue
@@ -185,25 +196,8 @@ def run_diffusion_episode(
 
         new_phase = int(bridge.phase[0].item())
 
-        retried = (
-            "grasp_retry" in info
-            and bool(info["grasp_retry"][0])
-        )
-
-        if "lift_failed" in info and bool(info["lift_failed"][0]):
-            log.append({
-                "event": "lift_failure",
-                "retried": retried,
-                "reward": float(reward[0]),
-                "total_grasp_retries": int(
-                    info["total_grasp_retries"][0]
-                ),
-            })
-
-        if phase == bridge.CARRY and (
-            new_phase != bridge.CARRY or retried
-        ):
-            # Discard queued actions after release, failure or regrasp.
+        if phase == bridge.CARRY and new_phase != bridge.CARRY:
+            # Discard queued actions after release or failure.
             agent.reset()
 
         if (

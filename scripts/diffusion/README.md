@@ -336,13 +336,34 @@ Diffusion 실행 코드의 환경 설정도 동일하게 동기화해야 한다.
 ### Common Execution Conditions
 
 - Shared physical grasp executor and bridge.
-- Lift failure detection and one regrasp attempt per pick.
-- Reset diffusion action queue and observation history after regrasp.
+- Scripted approach, grasp, initial lift and grasp verification.
+- One scripted regrasp attempt before starting the low-level policy.
+- Start diffusion inference only after successful grasp verification.
+- Exclude scripted grasp-check actions from BC and Diffusion training.
+- Share the same low-level transition filter across BC and Diffusion.
+- Reset diffusion action queue and observation history for each pick.
 - Skip unnecessary corrections during approach.
 - Maximum low-level steps: 5000.
 - Additional terminal settling: 3 seconds.
 - Matched evaluation conditions across BC, PPO and Diffusion.
 
-All 116 local tests passed.
+All 119 local tests passed (66 common BC/PPO + 53 Diffusion).
+Tests cover scripted grasp handoff and shared dataset filtering.
 Actual physical behavior and folding performance in Isaac Sim
 still require validation.
+
+### Scripted Grasp and Learned Carry
+
+1. High-level BC selects the pick position.
+2. The script approaches and closes the gripper.
+3. The script settles, lifts and verifies the grasp.
+4. On failure, the script retries the grasp once by default.
+5. Only a verified grasp starts the low-level policy.
+6. The low-level policy carries, folds and releases the cloth.
+
+Existing scripted demonstrations retain detailed phases in
+low_level_phase_detail.npy. Grasp-check commands are excluded
+during dataset loading without modifying the original data.
+
+The observation and action dimensions remain unchanged.
+Low-level policies must be retrained for the new execution boundary.

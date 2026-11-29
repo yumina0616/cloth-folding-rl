@@ -351,50 +351,34 @@ def test_iteration_limit():
         )
 
 
-class RetryFakeBridge(FakeBridge):
+class ScriptedRetryFakeBridge(FakeBridge):
 
-    def __init__(self):
+    def __init__(self, agent):
         super().__init__()
-        self.retried = False
+        self.agent = agent
 
-    def step_low_level(self, action):
+    def begin_pick(self, pick_xy):
+        calls_before = self.agent.calls
 
-        if int(self.phase[0]) == self.CARRY and not self.retried:
+        obs, info = super().begin_pick(pick_xy)
 
-            self.retried = True
-            self.carry_calls += 1
-            self.low_steps += 1
+        attempts = 2 if self.pick_calls == 1 else 1
 
-            return (
-                self.observation(),
-                torch.tensor([-1.0]),
-                torch.tensor([False]),
-                {
-                    "grasp_retry": torch.tensor([True]),
-                    "lift_failed": torch.tensor([True]),
-                    "total_grasp_retries": torch.tensor([1]),
-                    "released": torch.tensor([False]),
-                    "fold_success": torch.tensor([False]),
-                    "invalid": torch.tensor([False]),
-                    "timeout": torch.tensor([False]),
-                    "phase": self.phase.clone(),
-                    "pair_index": self.pair_index.clone(),
-                    "status": {
-                        "dropped": torch.tensor([False]),
-                        "slipped": torch.tensor([False]),
-                        "lift_verified": torch.tensor([False]),
-                    },
-                },
-            )
+        info["grasp_attempts"] = torch.tensor([attempts])
+        info["grasp_retry_count"] = torch.tensor([attempts - 1])
+        info["grasp_verified"] = torch.tensor([True])
 
-        return super().step_low_level(action)
+        assert self.agent.calls == calls_before
+        assert self.agent.remaining_actions == 0
+
+        return obs, info
 
 
-def test_regrasp_discards_old_diffusion_plan():
+def test_scripted_regrasp_before_diffusion():
 
-    bridge = RetryFakeBridge()
     high = FakeHighPolicy()
     agent = FakeDiffusionAgent()
+    bridge = ScriptedRetryFakeBridge(agent)
 
     result = run_diffusion_episode(
         bridge, high, agent,
@@ -402,25 +386,33 @@ def test_regrasp_discards_old_diffusion_plan():
     )
 
     assert result["success"]
-    assert bridge.retried
 
     assert high.calls == 2
     assert bridge.pick_calls == 2
-    assert agent.calls == 3
+    assert agent.calls == 2
 
-    assert result["total_low_steps"] == 3
-    assert result["diffusion_plans"] == 3
+    assert result["total_low_steps"] == 2
+    assert result["diffusion_plans"] == 2
 
     assert agent.remaining_actions == 0
 
-    failures = [
+    picks = [
         event for event in result["transitions"]
-        if event["event"] == "lift_failure"
+        if event["event"] == "pick"
     ]
 
-    assert len(failures) == 1
-    assert failures[0]["retried"]
-    assert failures[0]["total_grasp_retries"] == 1
+    assert len(picks) == 2
+    assert picks[0]["grasp_attempts"] == 2
+    assert picks[0]["grasp_retry_count"] == 1
+    assert picks[0]["grasp_verified"]
+
+    assert picks[1]["grasp_attempts"] == 1
+    assert picks[1]["grasp_retry_count"] == 0
+
+    assert not any(
+        event["event"] == "lift_failure"
+        for event in result["transitions"]
+    )
 
 
 class SkippedCorrectionFakeBridge(FakeBridge):

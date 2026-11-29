@@ -1,4 +1,4 @@
-﻿"""Boundary-aware low-level dataset for Diffusion Policy."""
+"""Boundary-aware low-level dataset for Diffusion Policy."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,8 +11,8 @@ from torch.utils.data import Dataset
 from scripts.learning.demonstration_dataset import (
     load_episode,
     _check_log,
-    CARRY_PHASE,
-    RELEASE_PHASES,
+    load_phase_details,
+    is_low_transition,
 )
 
 from scripts.learning.policy_contract import (
@@ -45,10 +45,19 @@ def load_diffusion_episode(directory):
 
     segments = []
     cursor = 0
-    allowed = {CARRY_PHASE, *RELEASE_PHASES}
 
     with np.load(folder / "low_level.npz", allow_pickle=False) as log:
         phases, _, _, _, _ = _check_log(log)
+
+        context = json.loads(
+            (folder / "context.json").read_text(
+                encoding="utf-8"
+            )
+        )
+
+        details = load_phase_details(
+            folder, len(phases), episode.mode, context
+        )
 
         for record in records:
             start = record["low_level_start"]
@@ -56,16 +65,8 @@ def load_diffusion_episode(directory):
             segment_start = cursor
 
             for t in range(start + 1, end):
-                previous = str(phases[t - 1]).strip()
-                current = str(phases[t]).strip()
-
-                valid = (
-                    previous in allowed
-                    and current in allowed
-                    and not (
-                        previous in RELEASE_PHASES
-                        and current == CARRY_PHASE
-                    )
+                valid = is_low_transition(
+                    phases, details, t
                 )
 
                 if valid:
