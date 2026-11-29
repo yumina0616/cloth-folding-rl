@@ -468,7 +468,7 @@ class BatchedFoldExecutor:
         distances = pair_distances(self.corners(), pairs)
         success = fold_success(self.corners(), pairs, success_threshold)
         good = (mask & self.policy_attempt_active & self.policy_released
-                & ~self.dropped & ~self.policy_slipped
+                & ~self.dropped
                 & (~self.physical | self.policy_lift_verified))
         return {
             "released": self.policy_released & mask,

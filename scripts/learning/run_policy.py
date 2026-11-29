@@ -166,6 +166,16 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
                 root_action = torch.as_tensor(command[None, :], device=bridge.device)
             _, reward, _, info = bridge.step_low_level(root_action)
 
+            if "slip_event" in info and bool(info["slip_event"][0]):
+                log.append({
+                    "event": "slip",
+                    "slipped": True,
+                    "pair_index": int(info["pair_index"][0]),
+                    "low_steps": int(bridge.low_steps[0]),
+                    "reward": float(reward[0]),
+                    "invalid": bool(info["invalid"][0]),
+                })
+
             if bool(info["released"][0]) or bool(info["fold_success"][0]) or bool(info["invalid"][0]):
                 log.append({"event": "low_transition", "phase": int(info["phase"][0]),
                             "pair_index": int(info["pair_index"][0]),
@@ -282,6 +292,16 @@ def collect_ppo_episode(bridge, high_model, low_model,
             raise RuntimeError(f"Unknown bridge phase: {phase}")
 
         pending_high.reward += reward
+
+        if "slip_event" in info and bool(info["slip_event"][0]):
+            events.append({
+                "event": "slip",
+                "slipped": True,
+                "pair_index": int(info["pair_index"][0]),
+                "low_steps": int(bridge.low_steps[0]),
+                "reward": reward,
+                "invalid": bool(info["invalid"][0]),
+            })
 
         new_phase = int(bridge.phase[0].item())
         if new_phase in (bridge.PICK, bridge.DONE):
