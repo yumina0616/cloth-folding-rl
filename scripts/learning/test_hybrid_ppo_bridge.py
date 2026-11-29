@@ -65,7 +65,7 @@ class MockExecutor:
 
     def grasp_corner(self, source, active=None, pick_xy=None,
                      policy_controls_lift=False, correction=None):
-        assert policy_controls_lift and pick_xy.shape == (self.num_envs, 2)
+        assert not policy_controls_lift and pick_xy.shape == (self.num_envs, 2)
         self.pick_calls += 1
         self.correction_flags.append(
             correction is not None and bool(correction.any())
@@ -489,37 +489,48 @@ def test_skipped_correction_is_not_pick_failure(monkeypatch):
     assert (reward >= 9).all()
 
 
-class RetryMockExecutor(MockExecutor):
+class ScriptedGraspMockExecutor(MockExecutor):
 
-    def __init__(self):
+    def __init__(self, outcomes):
         super().__init__(n=1)
 
-        self.check_lift = 0.02
-        self.hand_z = 0.0
-        self.retry_calls = 0
-        self.retry_ok = True
-
+        self.outcomes = outcomes
+        self.attempts = 0
         self.lift_verified[:] = False
 
-    def tcp(self):
-        result = torch.zeros((1, 3))
-        result[:, 2] = self.hand_z
-        return result
+    def grasp_corner(
+        self, source, active=None, pick_xy=None,
+        policy_controls_lift=False, correction=None,
+    ):
+        assert not policy_controls_lift
 
-    def retry_policy_grasp(self, active):
+        self.pick_calls += 1
+        self.attempts = 0
+        success = False
 
-        assert active.all()
-        assert self.held_vertex.item() >= 0
+        for outcome in self.outcomes[:2]:
+            self.attempts += 1
 
-        self.retry_calls += 1
-        self.hand_z = 0.0
-        self.lift_verified[:] = False
+            if outcome:
+                success = True
+                break
 
-        return torch.tensor([self.retry_ok]), {}
+        self.lift_verified[:] = success
+
+        if success:
+            self.held_vertex[active] = source[active]
+        else:
+            self.held_vertex[active] = -1
+
+        return torch.tensor([success]), {
+            "attempts": torch.tensor([self.attempts]),
+            "grasp_verified": torch.tensor([success]),
+        }
 
 
-def make_retry_bridge():
-    ex = RetryMockExecutor()
+def make_scripted_bridge(outcomes):
+
+    ex = ScriptedGraspMockExecutor(outcomes)
 
     b = HybridPPOBridge(
         ex,
@@ -528,142 +539,100 @@ def make_retry_bridge():
         max_low_steps=20,
     )
 
-    b.begin_pick(torch.zeros((1, 2)))
-
     return ex, b
 
 
-def trigger_lift_failure(ex, b):
+def test_scripted_lift_success_enters_carry():
 
-    ex.hand_z = 0.03
+    ex, b = make_scripted_bridge([True])
 
-    _, _, done, info = b.step_low_level(valid_action(ex))
+    _, info = b.begin_pick(torch.zeros((1, 2)))
 
-    assert not done.any()
-    assert not info["lift_failed"].any()
-
-    return b.step_low_level(valid_action(ex))
-
-
-def test_verified_lift_does_not_retry():
-
-    ex, b = make_retry_bridge()
-
-    ex.hand_z = 0.03
-    ex.lift_verified[:] = True
-
-    for _ in range(4):
-        _, _, done, info = b.step_low_level(valid_action(ex))
-
-        assert not done.any()
-        assert not info["lift_failed"].any()
-
-    assert ex.retry_calls == 0
-
-
-def test_transient_lift_failure_does_not_retry():
-
-    ex, b = make_retry_bridge()
-
-    ex.hand_z = 0.03
-
-    b.step_low_level(valid_action(ex))
-
-    ex.lift_verified[:] = True
-
-    _, _, done, info = b.step_low_level(valid_action(ex))
-
-    assert not done.any()
-    assert not info["lift_failed"].any()
-    assert ex.retry_calls == 0
-    assert b.lift_failure_ticks.item() == 0
-
-
-def test_policy_grasp_retries_once():
-
-    ex, b = make_retry_bridge()
-
-    _, reward, done, info = trigger_lift_failure(ex, b)
-
-    assert info["lift_failed"].all()
-    assert info["grasp_retry"].all()
-    assert not info["invalid"].any()
-    assert not done.any()
+    assert info["pick_initialized"].all()
+    assert info["grasp_verified"].all()
 
     assert int(b.phase[0]) == b.CARRY
-    assert ex.retry_calls == 1
-    assert ex.pick_calls == 1
+    assert info["grasp_attempts"].item() == 1
+    assert info["grasp_retry_count"].item() == 0
 
-    assert b.low_steps.item() == 2
-    assert b.total_grasp_retries.item() == 1
-
-    assert reward.item() < 0
+    assert ex.calls == 0
+    assert b.low_steps.item() == 0
 
 
-def test_successful_retry_continues_folding():
+def test_scripted_retry_success_enters_carry():
 
-    ex, b = make_retry_bridge()
+    ex, b = make_scripted_bridge([False, True])
 
-    trigger_lift_failure(ex, b)
+    _, info = b.begin_pick(torch.zeros((1, 2)))
 
-    ex.hand_z = 0.03
-    ex.lift_verified[:] = True
+    assert info["pick_initialized"].all()
+    assert info["grasp_verified"].all()
 
-    b.step_low_level(valid_action(ex))
-
-    ex.next_release[:] = True
-    b.step_low_level(valid_action(ex))
-
-    ex.next_release[:] = False
-
-    for _ in range(5):
-        if int(b.phase[0]) != b.SETTLE:
-            break
-
-        b.step_low_level(valid_action(ex))
+    assert int(b.phase[0]) == b.CARRY
+    assert info["grasp_attempts"].item() == 2
+    assert info["grasp_retry_count"].item() == 1
+    assert info["total_grasp_retries"].item() == 1
 
     assert not b.invalid.any()
-    assert int(b.phase[0]) == b.PICK
-    assert b.pair_index.item() == 1
-    assert ex.retry_calls == 1
+
+
+def test_scripted_retry_does_not_call_low_policy():
+
+    ex, b = make_scripted_bridge([False, True])
 
     b.begin_pick(torch.zeros((1, 2)))
 
-    assert b.grasp_retry_count.item() == 0
-    assert b.total_grasp_retries.item() == 1
-
-
-def test_second_lift_failure_ends_episode():
-
-    ex, b = make_retry_bridge()
-
-    trigger_lift_failure(ex, b)
-
-    _, reward, done, info = trigger_lift_failure(ex, b)
-
-    assert done.all()
-    assert info["invalid"].all()
-    assert info["lift_failed"].all()
-    assert not info["grasp_retry"].any()
-
-    assert ex.retry_calls == 1
     assert ex.pick_calls == 1
+    assert ex.attempts == 2
 
-    assert reward.item() < 0
+    assert ex.calls == 0
+    assert b.low_steps.item() == 0
+    assert b.pair_index.item() == 0
 
 
-def test_failed_scripted_regrasp_ends_episode():
+def test_scripted_retry_failure_ends_episode():
 
-    ex, b = make_retry_bridge()
+    ex, b = make_scripted_bridge([False, False])
 
-    ex.retry_ok = False
+    _, info = b.begin_pick(torch.zeros((1, 2)))
 
-    _, reward, done, info = trigger_lift_failure(ex, b)
+    assert not info["pick_initialized"].any()
+    assert not info["grasp_verified"].any()
+
+    assert int(b.phase[0]) == b.DONE
+    assert b.invalid.all()
+
+    assert info["grasp_attempts"].item() == 2
+    assert info["grasp_retry_count"].item() == 1
+    assert ex.calls == 0
+
+
+def test_scripted_retry_limit():
+
+    ex, b = make_scripted_bridge([False, False, True])
+
+    _, info = b.begin_pick(torch.zeros((1, 2)))
+
+    assert ex.attempts == 2
+    assert not info["pick_initialized"].any()
+    assert int(b.phase[0]) == b.DONE
+
+
+def test_drop_after_verified_lift_ends_episode():
+
+    ex, b = make_scripted_bridge([True])
+
+    b.begin_pick(torch.zeros((1, 2)))
+
+    ex.next_drop[:] = True
+
+    _, reward, done, info = b.step_low_level(
+        valid_action(ex)
+    )
 
     assert done.all()
     assert info["invalid"].all()
-    assert info["lift_failed"].all()
-    assert not info["grasp_retry"].any()
+    assert ex.attempts == 1
+    assert b.total_grasp_retries.item() == 0
 
-    assert ex.retry_calls == 1
     assert reward.item() < 0

@@ -70,7 +70,7 @@ class _FakeExecutor:
         return self.positions[torch.arange(1), source]
 
     def grasp_corner(self, source, active=None, pick_xy=None, policy_controls_lift=False):
-        assert policy_controls_lift
+        assert not policy_controls_lift
         assert active.item()
         self.pick_xys.append(pick_xy.clone())
         self.held_vertex[0] = source[0]

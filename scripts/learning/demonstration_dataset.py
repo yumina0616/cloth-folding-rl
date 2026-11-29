@@ -81,6 +81,45 @@ def _check_log(log):
     return phase, action, corners, tcp, grasping
 
 
+def load_phase_details(folder, n, mode, context):
+    """Read detailed phases to exclude scripted grasp-check commands."""
+    path = Path(folder) / "low_level_phase_detail.npy"
+
+    if not path.is_file():
+        if (
+            mode == "physical"
+            and context.get("source") == "scripted_rectangular_fold_demo"
+        ):
+            raise ValueError("Missing detailed phases for scripted lift")
+        return None
+
+    details = np.load(path, allow_pickle=False)
+
+    if details.shape != (n,):
+        raise ValueError("Detailed phase count does not match low-level log")
+
+    return details
+
+
+def is_low_transition(phases, details, t):
+    """Keep learned carry/release actions, excluding scripted lift."""
+    current = str(phases[t]).strip()
+    previous = str(phases[t - 1]).strip()
+    allowed = {CARRY_PHASE, *RELEASE_PHASES}
+
+    if previous not in allowed or current not in allowed:
+        return False
+
+    if previous in RELEASE_PHASES and current == CARRY_PHASE:
+        return False
+
+    if details is not None:
+        if str(details[t]).strip().endswith("_grasp_check"):
+            return False
+
+    return True
+
+
 def _record_pair_index(record, order, pair_count):
     """Resolve the goal pair, allowing legacy two-pick data without pair_index.
 
@@ -137,6 +176,9 @@ def load_episode(directory):
     high_obs, high_actions, low_obs, low_actions = [], [], [], []
     with np.load(folder / "low_level.npz", allow_pickle=False) as log:
         phases, commands, corners, tcp, grasping = _check_log(log)
+        details = load_phase_details(
+            folder, len(commands), mode, context
+        )
         last_end = 0
         for order, record in enumerate(records):
             pair_index = _record_pair_index(record, order, len(pairs))
@@ -157,15 +199,7 @@ def load_episode(directory):
             high_actions.append(normalize_action(pick))
 
             for t in range(start + 1, end):
-                phase = str(phases[t]).strip()
-                prev_phase = str(phases[t - 1]).strip()
-                allowed_phases = {CARRY_PHASE, *RELEASE_PHASES}
-
-                if (
-                    prev_phase not in allowed_phases
-                    or phase not in allowed_phases
-                    or (prev_phase in RELEASE_PHASES and phase == CARRY_PHASE)
-                ):
+                if not is_low_transition(phases, details, t):
                     continue
 
                 prior_corners = corners[t - 1]

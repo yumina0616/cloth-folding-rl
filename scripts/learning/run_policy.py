@@ -143,7 +143,18 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
             log.append({"event": "correction_skipped" if skipped else "pick",
                         "pair_index": int(bridge.pair_index[0]),
                         "world_pick_xy": pick_xy.tolist(),
-                        "initialized": bool(info["pick_initialized"][0])})
+                        "initialized": bool(info["pick_initialized"][0]),
+                        "grasp_verified": bool(info.get(
+                            "grasp_verified", info["pick_initialized"]
+                        )[0]),
+                        "grasp_attempts": int(info.get(
+                            "grasp_attempts", info["pick_initialized"].long()
+                        )[0]),
+                        "grasp_retry_count": int(info.get(
+                            "grasp_retry_count", torch.zeros_like(
+                                info["pick_initialized"], dtype=torch.long
+                            )
+                        )[0])})
         else:
             # SETTLE advances the simulator without taking an additional actor decision.
             if phase == bridge.SETTLE:
@@ -154,16 +165,6 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
                 command = decode_low_action(output, lower, upper)
                 root_action = torch.as_tensor(command[None, :], device=bridge.device)
             _, reward, _, info = bridge.step_low_level(root_action)
-
-            if "lift_failed" in info and bool(info["lift_failed"][0]):
-                log.append({
-                    "event": "lift_failure",
-                    "retried": bool(info["grasp_retry"][0]),
-                    "reward": float(reward[0]),
-                    "total_grasp_retries": int(
-                        info["total_grasp_retries"][0]
-                    ),
-                })
 
             if bool(info["released"][0]) or bool(info["fold_success"][0]) or bool(info["invalid"][0]):
                 log.append({"event": "low_transition", "phase": int(info["phase"][0]),
@@ -230,6 +231,17 @@ def collect_ppo_episode(bridge, high_model, low_model,
                 "event": "correction_skipped" if skipped else "pick",
                 "pair_index": int(bridge.pair_index[0]),
                 "initialized": bool(info["pick_initialized"][0]),
+                "grasp_verified": bool(info.get(
+                    "grasp_verified", info["pick_initialized"]
+                )[0]),
+                "grasp_attempts": int(info.get(
+                    "grasp_attempts", info["pick_initialized"].long()
+                )[0]),
+                "grasp_retry_count": int(info.get(
+                    "grasp_retry_count", torch.zeros_like(
+                        info["pick_initialized"], dtype=torch.long
+                    )
+                )[0]),
             })
 
             if skipped:
@@ -270,29 +282,6 @@ def collect_ppo_episode(bridge, high_model, low_model,
             raise RuntimeError(f"Unknown bridge phase: {phase}")
 
         pending_high.reward += reward
-
-        retried = (
-            "grasp_retry" in info
-            and bool(info["grasp_retry"][0])
-        )
-
-        if retried:
-            if not current_low:
-                raise RuntimeError("Regrasp without policy action")
-
-            events.append({
-                "event": "grasp_retry",
-                "pair_index": int(bridge.pair_index[0]),
-                "low_samples": len(current_low),
-                "reward": reward,
-            })
-
-            # End the failed low-level attempt, but keep the
-            # original high-level option active.
-            current_low[-1].done = True
-            low_episodes.append(current_low)
-            current_low = []
-            continue
 
         new_phase = int(bridge.phase[0].item())
         if new_phase in (bridge.PICK, bridge.DONE):

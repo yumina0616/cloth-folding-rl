@@ -1,7 +1,7 @@
 """Stage 6: batched hybrid pick/low-level rollout bridge for BatchedFoldExecutor.
 
 This is NOT a full PPO trainer or Gym environment. Its API splits a decision into:
-  begin_pick(pick_xy): pick policy chooses world XY, scripted IK closes fingers;
+  begin_pick(pick_xy): pick policy chooses world XY, script grasps, lifts and verifies;
   step_low_level(action): low-level actor supplies absolute root-frame 8D IK goals.
 
 For a first integration test, source corner order is fixed by `pairs` (robot-near
@@ -77,8 +77,6 @@ class HybridPPOBridge:
         )
         self.grasp_retry_count = torch.zeros_like(self.low_steps)
         self.total_grasp_retries = torch.zeros_like(self.low_steps)
-        self.lift_failure_ticks = torch.zeros_like(self.low_steps)
-        self.grasp_hand_start_z = self.ex.tcp()[:, 2].clone()
 
         self.prev_corners = self.ex.corners().clone()
 
@@ -103,8 +101,8 @@ class HybridPPOBridge:
         """Execute scripted approach/close for envs requesting pick (BLOCKING).
 
         pick_xy is (N,2) WORLD coordinates. For non-PICK envs input is ignored.
-        A physical return of ok=True is only an initialized grasp attempt;
-        successful physical hold is verified during learned lift.
+        Physical grasping includes scripted lift and verification.
+        Only verified grasps enter the learned carry phase.
         """
         pick_xy = torch.as_tensor(pick_xy, device=self.device, dtype=self.ex.corners().dtype)
         if pick_xy.shape != (self.n, 2) or not bool(torch.isfinite(pick_xy).all()):
@@ -123,7 +121,7 @@ class HybridPPOBridge:
             xy[~active] = fallback[~active]
         correction = active & (self.correction_count > 0)
         kwargs = {"active": active, "pick_xy": xy,
-                  "policy_controls_lift": True}
+                  "policy_controls_lift": False}
 
         if bool(correction.any()):
             kwargs["correction"] = correction
@@ -151,20 +149,25 @@ class HybridPPOBridge:
 
         self.correction_count -= skipped.long()
         self.low_steps = torch.where(active, 0, self.low_steps)
+        attempts = info.get("attempts", ok.long())
+        retry_count = (attempts - 1).clamp_min(0)
+
         self.grasp_retry_count = torch.where(
-            active, 0, self.grasp_retry_count
+            active, retry_count, self.grasp_retry_count
         )
-        self.lift_failure_ticks = torch.where(
-            active, 0, self.lift_failure_ticks
+        self.total_grasp_retries += torch.where(
+            active, retry_count, 0
         )
-        self.grasp_hand_start_z = torch.where(
-            active, self.ex.tcp()[:, 2], self.grasp_hand_start_z
-        )
+
         # The scripted grasp takes physics steps and can move the cloth; avoid rewarding
         # those steps as if they were low-level policy actions.
         self.prev_corners = self.ex.corners().clone()
         return self.observation(), {
             "pick_initialized": ok,
+            "grasp_verified": ok.clone(),
+            "grasp_attempts": attempts.clone(),
+            "grasp_retry_count": self.grasp_retry_count.clone(),
+            "total_grasp_retries": self.total_grasp_retries.clone(),
             "correction_skipped": skipped,
             "details": info,
         }
@@ -207,65 +210,6 @@ class HybridPPOBridge:
         failure = active & (status["dropped"] | status["slipped"])
         timeout = active & (self.low_steps >= self.max_low_steps)
 
-        lift_failed = torch.zeros_like(active)
-        retried = torch.zeros_like(active)
-
-        # The learned policy still controls the lift.
-        # Only physical grasp recovery is scripted.
-        if (
-            self.n == 1
-            and self.ex.physical
-            and hasattr(self.ex, "retry_policy_grasp")
-        ):
-            hand_rise = (
-                self.ex.tcp()[:, 2] - self.grasp_hand_start_z
-            )
-
-            suspect = (
-                active
-                & ~released
-                & ~status["lift_verified"]
-                & (hand_rise >= self.ex.check_lift)
-            )
-
-            self.lift_failure_ticks = torch.where(
-                suspect, self.lift_failure_ticks + 1, 0
-            )
-
-            required = max(
-                1, math.ceil(1.0 / self.ex.base.physics_dt)
-            )
-
-            lift_failed = (
-                suspect
-                & (self.lift_failure_ticks >= required)
-            )
-
-            retry_mask = (
-                lift_failed
-                & (self.grasp_retry_count < 1)
-                & ~failure
-                & ~timeout
-            )
-
-            if bool(retry_mask.any()):
-                self.grasp_retry_count += retry_mask.long()
-                self.total_grasp_retries += retry_mask.long()
-
-                ok, _ = self.ex.retry_policy_grasp(retry_mask)
-                retried = retry_mask & ok
-
-                self.grasp_hand_start_z = torch.where(
-                    retried,
-                    self.ex.tcp()[:, 2],
-                    self.grasp_hand_start_z,
-                )
-
-                self.lift_failure_ticks = torch.where(
-                    retry_mask, 0, self.lift_failure_ticks
-                )
-
-            failure |= lift_failed & ~retried
 
         # Releasing before lift verification is a failed attempt.
         if self.ex.physical:
@@ -373,7 +317,7 @@ class HybridPPOBridge:
         # Final success bonus only once, on completion; no false repeated bonus.
         reward = fold_reward(
             before, after, self.pairs, success,
-            failure | lift_failed,
+            failure,
         )
         reward = torch.where(
             active | completed | terminal_completed,
@@ -383,8 +327,6 @@ class HybridPPOBridge:
         done = self.phase == self.DONE
         self.prev_corners = self.ex.corners().clone()
         return self.observation(), reward, done, {
-            "grasp_retry": retried.clone(),
-            "lift_failed": lift_failed.clone(),
             "total_grasp_retries": self.total_grasp_retries.clone(),
             "phase": self.phase.clone(), "released": released,
             "pick_required": self.phase == self.PICK,
