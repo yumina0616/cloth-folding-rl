@@ -44,6 +44,7 @@ from rectangular_fold_geometry import (
 from run_config import DEFAULT_CONFIG, apply_config_defaults
 from scripts.learning.policy_contract import (
     VERSION, decode_action, decode_low_action,
+    decode_low_policy_action,
     encode_observation, encode_low_observation,
     HIGH_OBS_SIZE, LOW_OBS_SIZE,
 )
@@ -72,12 +73,12 @@ def load_bc_models(bc_dir, grasp_mode, device="cpu"):
         raise ValueError("Low-level action bounds do not match the policy contract/coordinate frame")
     low = np.asarray(data["low"], dtype=np.float32)
     high = np.asarray(data["high"], dtype=np.float32)
-    if low.shape != (8,) or high.shape != (8,) or not np.isfinite(low).all() or not np.isfinite(high).all() or np.any(high <= low):
+    if low.shape not in ((4,), (8,)) or high.shape != low.shape or not np.isfinite(low).all() or not np.isfinite(high).all() or np.any(high <= low):
         raise ValueError("Invalid saved low-level action bounds")
 
     models = {}
     for level, expected_obs, expected_act in (
-        ("high", HIGH_OBS_SIZE, 2), ("low", LOW_OBS_SIZE, 8)
+        ("high", HIGH_OBS_SIZE, 2), ("low", LOW_OBS_SIZE, len(low))
     ):
         path = bc_dir / (level + "_bc_ppo.zip")
         model = PPO.load(path, device=device)
@@ -120,12 +121,14 @@ def policy_observation(bridge, grasp_mode, level):
 def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_iterations, oracle_pick=False):
     """Run one episode using frozen BC policies; no PPO gradient updates."""
     lower, upper = low_bounds
+    fixed_quat = None
     log = []
     for _ in range(max_iterations):
         phase = int(bridge.phase[0].item())
         if phase == bridge.DONE:
             break
         if phase == bridge.PICK:
+            fixed_quat = None
             obs = policy_observation(bridge, grasp_mode, "high")
             output, _ = high_model.predict(obs, deterministic=True)
             pick_xy = decode_action(output)
@@ -162,7 +165,14 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
             else:
                 obs = policy_observation(bridge, grasp_mode, "low")
                 output, _ = low_model.predict(obs, deterministic=True)
-                command = decode_low_action(output, lower, upper)
+                if len(lower) == 4:
+                    if fixed_quat is None:
+                        fixed_quat = obs[18:22].copy()
+                    command = decode_low_policy_action(
+                        output, lower, upper, fixed_quat
+                    )
+                else:
+                    command = decode_low_action(output, lower, upper)
                 root_action = torch.as_tensor(command[None, :], device=bridge.device)
             _, reward, _, info = bridge.step_low_level(root_action)
 
@@ -218,6 +228,7 @@ def collect_ppo_episode(bridge, high_model, low_model,
     from scripts.rl.ppo_policy_update import PPOTransition, sample_action
 
     lower, upper = low_bounds
+    fixed_quat = None
     high_transitions = []
     low_episodes = []
     current_low = []
@@ -228,6 +239,7 @@ def collect_ppo_episode(bridge, high_model, low_model,
         if phase == bridge.DONE:
             break
         if phase == bridge.PICK:
+            fixed_quat = None
             if pending_high is not None or current_low:
                 raise RuntimeError("Previous option has not finished")
             obs = policy_observation(bridge, grasp_mode, "high")
@@ -271,7 +283,14 @@ def collect_ppo_episode(bridge, high_model, low_model,
         if phase == bridge.CARRY:
             obs = policy_observation(bridge, grasp_mode, "low")
             raw, value, log_prob = sample_action(low_model, obs)
-            command = decode_low_action(raw, lower, upper)
+            if len(lower) == 4:
+                if fixed_quat is None:
+                    fixed_quat = obs[18:22].copy()
+                command = decode_low_policy_action(
+                    raw, lower, upper, fixed_quat
+                )
+            else:
+                command = decode_low_action(raw, lower, upper)
             root_action = torch.as_tensor(command[None, :], device=bridge.device)
             _, rewards, _, info = bridge.step_low_level(root_action)
             reward = float(rewards[0].item())
@@ -367,7 +386,11 @@ def train_one_ppo_episode(bridge, high_model, low_model, grasp_mode, low_bounds,
     lower, upper = low_bounds
     (output_dir / "low_action_bounds.json").write_text(
         json.dumps({"contract": VERSION, "action_frame": "robot_root",
-                    "action_order": ["x", "y", "z", "qw", "qx", "qy", "qz", "gripper"],
+                    "action_order": (
+                        ["x", "y", "z", "gripper"]
+                        if len(lower) == 4 else
+                        ["x", "y", "z", "qw", "qx", "qy", "qz", "gripper"]
+                    ),
                     "low": np.asarray(lower).tolist(),
                     "high": np.asarray(upper).tolist()}, indent=2), encoding="utf-8")
     (output_dir / "ppo_update_report.json").write_text(

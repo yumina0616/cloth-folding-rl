@@ -22,7 +22,10 @@ XY_HIGH = np.array([.78, .42], dtype=np.float32)
 HIGH_OBS_SIZE = 33  # corners (12), goals (16), mode (2), pair (2), correction (1)
 HIGH_ACTION_SIZE = 2  # world-frame pick XY
 LOW_OBS_SIZE = 29  # corners (12), tcp (3), previous IK (8), pair (2), grasp (1), distances (2), correction (1)
-LOW_ACTION_SIZE = 8  # robot-root [x, y, z, qw, qx, qy, qz, gripper]
+LOW_ACTION_SIZE = 8  # Raw IK command
+IK_ACTION_SIZE = 8
+LOW_POLICY_ACTION_SIZE = 4
+LOW_POLICY_ACTION_INDICES = [0, 1, 2, 7]
 OBS_SIZE = HIGH_OBS_SIZE  # compatibility with references to old observation size
 
 
@@ -146,6 +149,57 @@ def decode_low_action(action, low, high):
     return decoded.astype(np.float32)
 
 
+def check_low_policy_bounds(low, high):
+    low = finite_array(low, (LOW_POLICY_ACTION_SIZE,))
+    high = finite_array(high, (LOW_POLICY_ACTION_SIZE,))
+
+    if np.any(high <= low):
+        raise ValueError("Invalid low policy action bounds")
+
+    return low, high
+
+
+def extract_low_policy_action(action_root):
+    """Extract XYZ and gripper from an 8-D IK command."""
+    action = finite_array(action_root, (IK_ACTION_SIZE,))
+    return action[LOW_POLICY_ACTION_INDICES].copy()
+
+
+def normalize_low_policy_action(action, low, high):
+    """Normalize a 4-D policy action."""
+    action = finite_array(action, (LOW_POLICY_ACTION_SIZE,))
+    low, high = check_low_policy_bounds(low, high)
+
+    if np.any(action < low) or np.any(action > high):
+        raise ValueError("Low policy action outside saved bounds")
+
+    return (2 * (action - low) / (high - low) - 1).astype(np.float32)
+
+
+def decode_low_policy_action(action, low, high, fixed_quat):
+    """Convert a 4-D policy output into an 8-D IK command."""
+    action = finite_array(action, (LOW_POLICY_ACTION_SIZE,))
+    low, high = check_low_policy_bounds(low, high)
+    quat = finite_array(fixed_quat, (4,)).copy()
+
+    magnitude = np.linalg.norm(quat)
+
+    if magnitude < 1e-6:
+        raise ValueError("Invalid fixed quaternion")
+
+    quat /= magnitude
+
+    decoded = low + 0.5 * (np.clip(action, -1, 1) + 1) * (high - low)
+
+    gripper = 1.0 if decoded[3] >= 0 else -1.0
+
+    return np.concatenate([
+        decoded[:3],
+        quat,
+        [gripper],
+    ]).astype(np.float32)
+
+
 class _OfflinePolicySpaces(gym.Env):
     """Defines BC/PPO spaces only; not a simulator environment."""
     def reset(self, *, seed=None, options=None):
@@ -162,7 +216,7 @@ class HighPolicySpaces(_OfflinePolicySpaces):
 
 class LowPolicySpaces(_OfflinePolicySpaces):
     observation_space = gym.spaces.Box(-np.inf, np.inf, (LOW_OBS_SIZE,), np.float32)
-    action_space = gym.spaces.Box(-1., 1., (LOW_ACTION_SIZE,), np.float32)
+    action_space = gym.spaces.Box(-1., 1., (LOW_POLICY_ACTION_SIZE,), np.float32)
 
 
 # Retain import name for older code, but this is now HIGH-only (2-D action).
