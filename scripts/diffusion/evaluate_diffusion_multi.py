@@ -4,6 +4,7 @@ import argparse
 import json
 import subprocess
 from pathlib import Path
+from scripts.learning.training_progress import progress
 
 from scripts.learning.evaluate_multi import (
     evaluate as evaluate_baseline,
@@ -305,7 +306,11 @@ def main():
         args.start_seed + args.episodes,
     ))
 
-    for seed in seeds:
+    for seed in progress(
+        seeds,
+        len(seeds),
+        "BC/PPO/Diffusion evaluation seeds",
+    ):
 
         current_results = []
 

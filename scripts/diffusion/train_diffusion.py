@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader
 
 from scripts.learning.demonstration_dataset import split_episodes
 from scripts.learning.policy_contract import VERSION
+from scripts.learning.training_progress import progress
 
 from scripts.diffusion.diffusion_dataset import (
     load_diffusion_episodes,
@@ -121,7 +122,11 @@ def run_epoch(
 
     with torch.set_grad_enabled(training):
 
-        for batch in loader:
+        for batch in progress(
+            loader,
+            len(loader),
+            "Diffusion training" if training else "Diffusion validation",
+        ):
             obs = batch["obs"].to(device)
             actions = batch["actions"].to(device)
             mask = batch["mask"].to(device)
@@ -365,7 +370,15 @@ def train(
         flush=True,
     )
 
-    for epoch in range(start_epoch, epochs):
+    for epoch in progress(
+        range(start_epoch, epochs),
+        epochs - start_epoch,
+        "Diffusion remaining epochs",
+    ):
+        print(
+            f"[DIFFUSION] Starting epoch {epoch + 1}/{epochs}",
+            flush=True,
+        )
 
         train_loss = run_epoch(
             model,

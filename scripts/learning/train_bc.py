@@ -23,6 +23,7 @@ import torch
 from stable_baselines3 import PPO
 
 from scripts.learning.demonstration_dataset import load_episodes, split_episodes
+from scripts.learning.training_progress import progress
 from scripts.learning.policy_contract import (
     VERSION, HighPolicySpaces, LowPolicySpaces, XY_HIGH, XY_LOW,
     LOW_ACTION_SIZE, LOW_POLICY_ACTION_SIZE,
@@ -86,9 +87,29 @@ def _make_model(level, seed, device):
 
 def _validate(model, x, desired, level, low_bounds=None):
     model.policy.set_training_mode(False)
+    predictions_list = []
+    validation_batch_size = 4096
+
+    starts = range(0, len(x), validation_batch_size)
+
     with torch.no_grad():
-        estimates = model.policy.get_distribution(torch.as_tensor(x, device=model.device)).distribution.mean
-        predictions = estimates.clamp(-1.0, 1.0).cpu().numpy()
+        for start in progress(
+            starts,
+            len(starts),
+            f"BC {level} validation",
+        ):
+            batch = torch.as_tensor(
+                x[start:start + validation_batch_size],
+                device=model.device,
+            )
+
+            estimates = model.policy.get_distribution(batch).distribution.mean
+
+            predictions_list.append(
+                estimates.clamp(-1.0, 1.0).cpu().numpy()
+            )
+
+    predictions = np.concatenate(predictions_list, axis=0)
     if level == "high":
         scale = (XY_HIGH - XY_LOW) / 2
         rmse = float(np.sqrt(np.mean(((predictions - desired) * scale) ** 2)))
@@ -273,9 +294,21 @@ def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
                 flush=True
             )
 
-        for epoch in range(start_epoch, epochs):
+        for epoch in progress(
+            range(start_epoch, epochs),
+            epochs - start_epoch,
+            f"BC {level} remaining epochs",
+        ):
             model.policy.set_training_mode(True)
-            for indices in torch.randperm(len(x), device=model.device).split(batch_size):
+            batches = torch.randperm(
+                len(x), device=model.device
+            ).split(batch_size)
+
+            for indices in progress(
+                batches,
+                len(batches),
+                f"BC {level} epoch {epoch + 1}/{epochs}",
+            ):
                 prediction = model.policy.get_distribution(x[indices]).distribution.mean
                 loss = torch.nn.functional.mse_loss(prediction, y[indices])
                 optimizer.zero_grad()

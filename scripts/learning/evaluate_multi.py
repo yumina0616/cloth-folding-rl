@@ -4,6 +4,7 @@ import json
 import statistics
 import subprocess
 from pathlib import Path
+from scripts.learning.training_progress import progress
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -175,8 +176,11 @@ def main():
     for name in models:
         (output / name).mkdir()
 
-    for seed in range(args.start_seed,
-                      args.start_seed + args.episodes):
+    for seed in progress(
+        range(args.start_seed, args.start_seed + args.episodes),
+        args.episodes,
+        "BC/PPO evaluation seeds",
+    ):
 
         for name, current in models.items():
             folder = output / name
