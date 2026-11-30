@@ -73,7 +73,7 @@ def test_training_smoke_and_checkpoint(tmp_path):
 
     assert checkpoint["action_horizon"] == 2
     assert checkpoint["config"]["obs_dim"] == 29
-    assert checkpoint["config"]["action_dim"] == 8
+    assert checkpoint["config"]["action_dim"] == 4
 
     assert all(
         torch.isfinite(value).all()

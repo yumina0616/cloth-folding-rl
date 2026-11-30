@@ -22,6 +22,12 @@ from scripts.learning.policy_contract import (
 )
 
 
+from scripts.diffusion.diffusion_action import (
+    ACTION_INDICES,
+    check_action_bounds,
+)
+
+
 @dataclass
 class DiffusionEpisode:
     path: str
@@ -131,7 +137,12 @@ def observation_statistics(train_episodes):
         raise ValueError("Invalid observations")
 
     mean = obs.mean(axis=0)
-    std = np.maximum(obs.std(axis=0), 1e-6)
+    std = np.maximum(obs.std(axis=0), 0.01)
+
+    # Preserve quaternion and discrete observations.
+    skip_indices = [18, 19, 20, 21, 22, 23, 24, 25, 28]
+    mean[skip_indices] = 0.0
+    std[skip_indices] = 1.0
 
     return mean, std
 
@@ -161,7 +172,7 @@ class DiffusionSequenceDataset(Dataset):
         self.pred_horizon = pred_horizon
         self.action_horizon = action_horizon
 
-        self.action_low, self.action_high = _check_low_bounds(
+        self.action_low, self.action_high = check_action_bounds(
             action_low, action_high
         )
 
@@ -198,6 +209,9 @@ class DiffusionSequenceDataset(Dataset):
 
             if not ep.low_segments:
                 raise ValueError("Missing segment boundaries")
+
+            if len(self.action_low) == 4:
+                actions = actions[:, ACTION_INDICES]
 
             normalized_obs = (obs - self.obs_mean) / self.obs_std
 

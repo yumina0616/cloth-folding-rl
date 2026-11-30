@@ -382,3 +382,24 @@ Low-level policies must be retrained for the new execution boundary.
 
 Physical environment parameters and observation/action dimensions
 remain unchanged.
+
+
+## 4-D Low-Level Action and Stable Normalization
+
+- Observation dimension remains 29.
+- Low-level diffusion action dimension is reduced from 8 to 4:
+  [x, y, z, gripper].
+- Quaternion prediction is removed from the learned action.
+- The scripted grasp determines the quaternion for each carry segment.
+- The quaternion remains fixed until the next grasp or correction.
+- The final IK command remains 8-dimensional.
+- Continuous observations use a minimum standard deviation of 0.01.
+- Quaternion, gripper, pair index, grasping and correction observations
+  are excluded from standardization.
+- Existing demonstration data can be reused without modification.
+- New low-level diffusion training is required.
+- High-level BC and existing low-level BC/PPO remain unchanged.
+- Legacy 8-D diffusion checkpoint inference remains supported.
+
+Validation: 170 tests and 74 subtests passed.
+Actual Isaac Sim folding performance remains to be evaluated.

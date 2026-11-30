@@ -49,8 +49,8 @@ def training_action_bounds(episodes, margin=0.05):
     ):
         raise ValueError("Zero action quaternion")
 
-    lower = np.full(8, -1.0, dtype=np.float32)
-    upper = np.full(8, 1.0, dtype=np.float32)
+    lower = np.full(4, -1.0, dtype=np.float32)
+    upper = np.full(4, 1.0, dtype=np.float32)
 
     lower[:3] = actions[:, :3].min(axis=0) - margin
     upper[:3] = actions[:, :3].max(axis=0) + margin
@@ -279,7 +279,7 @@ def train(
 
     model = DiffusionPolicy(
         obs_dim=29,
-        action_dim=8,
+        action_dim=4,
         obs_horizon=obs_horizon,
         pred_horizon=pred_horizon,
         hidden_dim=hidden_dim,

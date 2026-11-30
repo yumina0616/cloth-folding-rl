@@ -1,4 +1,4 @@
-﻿"""Inference agent for the low-level Diffusion Policy."""
+"""Inference agent for the low-level Diffusion Policy."""
 
 from __future__ import annotations
 
@@ -15,6 +15,12 @@ from scripts.learning.policy_contract import (
     LOW_ACTION_SIZE,
     _check_low_bounds,
     decode_low_action,
+)
+
+
+from scripts.diffusion.diffusion_action import (
+    check_action_bounds,
+    decode_action_4d,
 )
 
 
@@ -37,9 +43,12 @@ class DiffusionAgent:
 
         if (
             model.obs_dim != LOW_OBS_SIZE
-            or model.action_dim != LOW_ACTION_SIZE
+            or model.action_dim not in (4, LOW_ACTION_SIZE)
         ):
             raise ValueError("Policy dimensions mismatch")
+
+        self.action_dim = model.action_dim
+        self.fixed_quat = None
 
         self.obs_horizon = model.obs_horizon
         self.pred_horizon = model.pred_horizon
@@ -67,10 +76,13 @@ class DiffusionAgent:
         ):
             raise ValueError("Invalid observation normalization")
 
-        self.action_low, self.action_high = _check_low_bounds(
+        self.action_low, self.action_high = check_action_bounds(
             normalization["action_low"],
             normalization["action_high"],
         )
+
+        if self.action_low.shape != (self.action_dim,):
+            raise ValueError("Action bounds and model mismatch")
 
         self.generator = torch.Generator(
             device=self.device
@@ -118,6 +130,7 @@ class DiffusionAgent:
     def reset(self, *, seed=None):
         """Clear all state at episode or pick boundaries."""
 
+        self.fixed_quat = None
         self.observations.clear()
         self.action_queue.clear()
 
@@ -171,7 +184,7 @@ class DiffusionAgent:
         if sequence.shape != (
             1,
             self.pred_horizon,
-            LOW_ACTION_SIZE,
+            self.action_dim,
         ):
             raise RuntimeError("Invalid predicted action sequence")
 
@@ -204,6 +217,26 @@ class DiffusionAgent:
 
     def predict_command(self, observation):
         """Return one decoded robot-root IK command."""
+
+        if self.action_dim == 4:
+            observation = np.asarray(
+                observation, dtype=np.float32
+            )
+
+            if observation.shape != (LOW_OBS_SIZE,):
+                raise ValueError("Invalid observation shape")
+
+            if self.fixed_quat is None:
+                self.fixed_quat = observation[18:22].copy()
+
+            action = self.predict(observation)
+
+            return decode_action_4d(
+                action,
+                self.action_low,
+                self.action_high,
+                self.fixed_quat,
+            )
 
         action = self.predict(observation)
 
