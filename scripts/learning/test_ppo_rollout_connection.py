@@ -394,3 +394,61 @@ def test_scripted_retry_creates_no_extra_low_trajectory(monkeypatch):
     assert picks[0]["grasp_attempts"] == 2
     assert picks[0]["grasp_retry_count"] == 1
     assert picks[1]["grasp_attempts"] == 1
+
+
+def test_four_dimensional_rollout(monkeypatch):
+    from scripts.learning.policy_contract import decode_low_policy_action
+
+    setup_modules(monkeypatch)
+    fn = load_collector()
+
+    quaternions = [
+        np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.8, 0.6, 0.0, 0.0], dtype=np.float32),
+    ]
+
+    commands = []
+
+    class FourDimensionalBridge(FakeBridge):
+        def step_low_level(self, action):
+            if self.phase[0] == self.CARRY:
+                commands.append(action.detach().cpu().numpy().copy())
+
+            return super().step_low_level(action)
+
+    def observation(bridge, mode, level):
+        if level == "high":
+            return np.zeros(33, dtype=np.float32)
+
+        obs = np.zeros(29, dtype=np.float32)
+        obs[18:22] = quaternions[int(bridge.pair_index[0])]
+        return obs
+
+    fn.__globals__["policy_observation"] = observation
+    fn.__globals__["decode_action"] = lambda raw: np.array([0.5, 0.1])
+    fn.__globals__["decode_low_policy_action"] = decode_low_policy_action
+
+    high, low = fn(
+        FourDimensionalBridge(),
+        FakeModel(2),
+        FakeModel(4),
+        "physical",
+        (
+            np.full(4, -1, dtype=np.float32),
+            np.full(4, 1, dtype=np.float32),
+        ),
+        max_iterations=12,
+    )
+
+    assert len(low) == 2
+    assert len(commands) == 2
+
+    for i, episode in enumerate(low):
+        assert episode[0].action.shape == (4,)
+        assert commands[i].shape == (1, 8)
+
+        np.testing.assert_allclose(
+            commands[i][0, 3:7],
+            quaternions[i],
+            atol=1e-6,
+        )
