@@ -16,6 +16,7 @@ from scripts.rl.ppo_policy_update import (
     ppo_update,
 )
 from scripts.learning.policy_contract import VERSION
+from scripts.learning.training_progress import progress
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -201,7 +202,11 @@ def main():
         if not (current / name).is_file():
             raise FileNotFoundError(current / name)
 
-    for r in range(start_round, args.rounds):
+    for r in progress(
+        range(start_round, args.rounds),
+        args.rounds - start_round,
+        "PPO remaining rounds",
+    ):
         round_dir = output / f"round_{r+1:04d}"
         round_dir.mkdir()
 
@@ -213,7 +218,11 @@ def main():
         episode_reports = []
 
         # Keep the policy fixed throughout this rollout batch.
-        for e in range(args.episodes_per_round):
+        for e in progress(
+            range(args.episodes_per_round),
+            args.episodes_per_round,
+            f"PPO round {r + 1}/{args.rounds} episodes",
+        ):
             seed = (
                 args.start_seed
                 + r * args.episodes_per_round

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
+from scripts.learning.training_progress import progress
 
 
 @dataclass
@@ -90,8 +91,20 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
         advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
     model.policy.set_training_mode(True)
     losses = []
-    for _ in range(epochs):
-        for indices in torch.randperm(len(flat), device=device).split(minibatch_size):
+    for epoch in progress(
+        range(epochs),
+        epochs,
+        "PPO update epochs",
+    ):
+        batches = torch.randperm(
+            len(flat), device=device
+        ).split(minibatch_size)
+
+        for indices in progress(
+            batches,
+            len(batches),
+            f"PPO update epoch {epoch + 1}/{epochs}",
+        ):
             values, log_probs, entropy = model.policy.evaluate_actions(
                 observations[indices], actions[indices])
             values = values.flatten()
