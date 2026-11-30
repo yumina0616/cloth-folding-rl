@@ -1,7 +1,7 @@
 """Load successful teleop demonstrations for separate high-level and low-level BC.
 
-High-level: 30-D cloth observation -> normalized pick XY (2-D).
-Low-level: 28-D previous state -> next absolute root-frame IK action (8-D).
+High-level: 33-D cloth observation -> normalized pick XY (2-D).
+Low-level: 29-D previous state -> next absolute root-frame IK action (8-D).
 Low-level actions are RAW here: train_bc.py must normalize them with saved bounds.
 
 A recorded row is written AFTER its action was executed. Consequently the low-level
@@ -31,9 +31,9 @@ RELEASE_PHASES = {"opening", "physical_release"}
 class Episode:
     path: str
     mode: str
-    observations: np.ndarray  # Legacy name: high-level (num_picks, 30)
+    observations: np.ndarray  # Legacy name: high-level (num_picks, 33)
     actions: np.ndarray       # Legacy name: high-level (num_picks, 2)
-    low_observations: np.ndarray  # (num_low_steps, 28)
+    low_observations: np.ndarray  # (num_low_steps, 29)
     low_actions: np.ndarray       # (num_low_steps, 8) unnormalized IK targets
 
     @property
@@ -81,6 +81,45 @@ def _check_log(log):
     return phase, action, corners, tcp, grasping
 
 
+def load_phase_details(folder, n, mode, context):
+    """Read detailed phases to exclude scripted grasp-check commands."""
+    path = Path(folder) / "low_level_phase_detail.npy"
+
+    if not path.is_file():
+        if (
+            mode == "physical"
+            and context.get("source") == "scripted_rectangular_fold_demo"
+        ):
+            raise ValueError("Missing detailed phases for scripted lift")
+        return None
+
+    details = np.load(path, allow_pickle=False)
+
+    if details.shape != (n,):
+        raise ValueError("Detailed phase count does not match low-level log")
+
+    return details
+
+
+def is_low_transition(phases, details, t):
+    """Keep learned carry/release actions, excluding scripted lift."""
+    current = str(phases[t]).strip()
+    previous = str(phases[t - 1]).strip()
+    allowed = {CARRY_PHASE, *RELEASE_PHASES}
+
+    if previous not in allowed or current not in allowed:
+        return False
+
+    if previous in RELEASE_PHASES and current == CARRY_PHASE:
+        return False
+
+    if details is not None:
+        if str(details[t]).strip().endswith("_grasp_check"):
+            return False
+
+    return True
+
+
 def _record_pair_index(record, order, pair_count):
     """Resolve the goal pair, allowing legacy two-pick data without pair_index.
 
@@ -97,6 +136,19 @@ def _record_pair_index(record, order, pair_count):
     if type(pair_index) is not int or not 0 <= pair_index < pair_count:
         raise ValueError(f"pair_index must be an integer from 0 to {pair_count - 1}")
     return pair_index
+
+
+def _record_correction(record, order, pair_count):
+    """Read correction metadata, with legacy record-order fallback."""
+    correction = record.get("correction", order >= pair_count)
+
+    if type(correction) is not bool:
+        raise ValueError("correction must be a boolean")
+
+    if correction != (order >= pair_count):
+        raise ValueError("Correction flag conflicts with record order")
+
+    return correction
 
 
 def load_episode(directory):
@@ -124,26 +176,32 @@ def load_episode(directory):
     high_obs, high_actions, low_obs, low_actions = [], [], [], []
     with np.load(folder / "low_level.npz", allow_pickle=False) as log:
         phases, commands, corners, tcp, grasping = _check_log(log)
+        details = load_phase_details(
+            folder, len(commands), mode, context
+        )
         last_end = 0
         for order, record in enumerate(records):
             pair_index = _record_pair_index(record, order, len(pairs))
+            correction = _record_correction(record, order, len(pairs))
             start, end = record["low_level_start"], record["low_level_end"]
             if (type(start) is not int or type(end) is not int
                     or not (0 <= last_end <= start < end <= len(commands))):
                 raise ValueError("Invalid, overlapping or out-of-order low-level segments")
             last_end = end
 
-            high_obs.append(encode_observation(record["observation"]["corners"], pairs, mode))
+            high_obs.append(encode_observation(
+                record["observation"]["corners"],
+                pairs, mode, pair_index, correction,
+            ))
             # Legacy virtual record stores the corner pick, not TCP XY; use the
             # first recorded TCP after grasp, consistent with the original loader.
             pick = (tcp[start, :2] if mode == "virtual" else record["action"]["pick"])
             high_actions.append(normalize_action(pick))
 
             for t in range(start + 1, end):
-                phase = str(phases[t]).strip()
-                prev_phase = str(phases[t - 1]).strip()
-                if prev_phase != CARRY_PHASE or phase not in {CARRY_PHASE, *RELEASE_PHASES}:
+                if not is_low_transition(phases, details, t):
                     continue
+
                 prior_corners = corners[t - 1]
                 pair_distances = np.array([
                     np.linalg.norm(prior_corners[a] - prior_corners[b])
@@ -151,7 +209,7 @@ def load_episode(directory):
                 ], dtype=np.float32)
                 low_obs.append(encode_low_observation(
                     prior_corners, tcp[t - 1], commands[t - 1], pair_index,
-                    bool(grasping[t - 1]), pair_distances,
+                    bool(grasping[t - 1]), pair_distances, correction,
                 ))
                 low_actions.append(np.asarray(commands[t], dtype=np.float32).copy())
 

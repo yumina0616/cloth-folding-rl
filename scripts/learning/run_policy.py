@@ -44,6 +44,7 @@ from rectangular_fold_geometry import (
 from run_config import DEFAULT_CONFIG, apply_config_defaults
 from scripts.learning.policy_contract import (
     VERSION, decode_action, decode_low_action,
+    decode_low_policy_action,
     encode_observation, encode_low_observation,
     HIGH_OBS_SIZE, LOW_OBS_SIZE,
 )
@@ -72,12 +73,12 @@ def load_bc_models(bc_dir, grasp_mode, device="cpu"):
         raise ValueError("Low-level action bounds do not match the policy contract/coordinate frame")
     low = np.asarray(data["low"], dtype=np.float32)
     high = np.asarray(data["high"], dtype=np.float32)
-    if low.shape != (8,) or high.shape != (8,) or not np.isfinite(low).all() or not np.isfinite(high).all() or np.any(high <= low):
+    if low.shape not in ((4,), (8,)) or high.shape != low.shape or not np.isfinite(low).all() or not np.isfinite(high).all() or np.any(high <= low):
         raise ValueError("Invalid saved low-level action bounds")
 
     models = {}
     for level, expected_obs, expected_act in (
-        ("high", HIGH_OBS_SIZE, 2), ("low", LOW_OBS_SIZE, 8)
+        ("high", HIGH_OBS_SIZE, 2), ("low", LOW_OBS_SIZE, len(low))
     ):
         path = bc_dir / (level + "_bc_ppo.zip")
         model = PPO.load(path, device=device)
@@ -97,27 +98,37 @@ def policy_observation(bridge, grasp_mode, level):
     """Encode the SAME observation order as the BC dataset (one environment only)."""
     state = bridge.observation()
     corners = _as_numpy(state["corners_w"])[0]
+    pair_idx = int(_as_numpy(state["pair_index"])[0])
+    correction = bool(_as_numpy(state["correction"])[0])
+
     if level == "high":
-        return encode_observation(corners, bridge.pairs, grasp_mode)
+        return encode_observation(
+            corners, bridge.pairs, grasp_mode,
+            pair_idx, correction,
+        )
     if level != "low":
         raise ValueError("Expected high or low policy")
     tcp = _as_numpy(state["tcp_w"])[0]
     previous = _as_numpy(state["ik_action_root"])[0]
-    pair_idx = int(_as_numpy(state["pair_index"])[0])
     grasping = bool(_as_numpy(state["grasping"])[0])
     distances = _as_numpy(state["pair_distances_m"])[0]
-    return encode_low_observation(corners, tcp, previous, pair_idx, grasping, distances)
+    return encode_low_observation(
+        corners, tcp, previous, pair_idx,
+        grasping, distances, correction,
+    )
 
 
 def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_iterations, oracle_pick=False):
     """Run one episode using frozen BC policies; no PPO gradient updates."""
     lower, upper = low_bounds
+    fixed_quat = None
     log = []
     for _ in range(max_iterations):
         phase = int(bridge.phase[0].item())
         if phase == bridge.DONE:
             break
         if phase == bridge.PICK:
+            fixed_quat = None
             obs = policy_observation(bridge, grasp_mode, "high")
             output, _ = high_model.predict(obs, deterministic=True)
             pick_xy = decode_action(output)
@@ -130,9 +141,23 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
             print("[BC] Pick predicted:", predicted_xy.tolist(),
                   "reference:", reference_xy.tolist(), flush=True)
             _, info = bridge.begin_pick(torch.as_tensor(pick_xy[None, :], device=bridge.device))
-            log.append({"event": "pick", "pair_index": int(bridge.pair_index[0]),
+            skipped = ("correction_skipped" in info and bool(info["correction_skipped"][0]))
+
+            log.append({"event": "correction_skipped" if skipped else "pick",
+                        "pair_index": int(bridge.pair_index[0]),
                         "world_pick_xy": pick_xy.tolist(),
-                        "initialized": bool(info["pick_initialized"][0])})
+                        "initialized": bool(info["pick_initialized"][0]),
+                        "grasp_verified": bool(info.get(
+                            "grasp_verified", info["pick_initialized"]
+                        )[0]),
+                        "grasp_attempts": int(info.get(
+                            "grasp_attempts", info["pick_initialized"].long()
+                        )[0]),
+                        "grasp_retry_count": int(info.get(
+                            "grasp_retry_count", torch.zeros_like(
+                                info["pick_initialized"], dtype=torch.long
+                            )
+                        )[0])})
         else:
             # SETTLE advances the simulator without taking an additional actor decision.
             if phase == bridge.SETTLE:
@@ -140,9 +165,27 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
             else:
                 obs = policy_observation(bridge, grasp_mode, "low")
                 output, _ = low_model.predict(obs, deterministic=True)
-                command = decode_low_action(output, lower, upper)
+                if len(lower) == 4:
+                    if fixed_quat is None:
+                        fixed_quat = obs[18:22].copy()
+                    command = decode_low_policy_action(
+                        output, lower, upper, fixed_quat
+                    )
+                else:
+                    command = decode_low_action(output, lower, upper)
                 root_action = torch.as_tensor(command[None, :], device=bridge.device)
             _, reward, _, info = bridge.step_low_level(root_action)
+
+            if "slip_event" in info and bool(info["slip_event"][0]):
+                log.append({
+                    "event": "slip",
+                    "slipped": True,
+                    "pair_index": int(info["pair_index"][0]),
+                    "low_steps": int(bridge.low_steps[0]),
+                    "reward": float(reward[0]),
+                    "invalid": bool(info["invalid"][0]),
+                })
+
             if bool(info["released"][0]) or bool(info["fold_success"][0]) or bool(info["invalid"][0]):
                 log.append({"event": "low_transition", "phase": int(info["phase"][0]),
                             "pair_index": int(info["pair_index"][0]),
@@ -160,10 +203,12 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
     final_distances = pair_distances(corners, bridge.pairs)[0]
     return {
         "completed": int(bridge.phase[0]) == bridge.DONE,
+        "correction_count": int(bridge.correction_count[0]),
         "invalid": bool(bridge.invalid[0]),
         "pair_distances_m": _as_numpy(final_distances).tolist(),
         "success": bool((final_distances <= bridge.threshold).all() and not bool(bridge.invalid[0])
-                        and int(bridge.pair_index[0]) == 1),
+                        and int(bridge.initial_pairs_completed[0]) == 2
+                        and int(bridge.phase[0]) == bridge.DONE),
         "transitions": log,
     }
 
@@ -183,6 +228,7 @@ def collect_ppo_episode(bridge, high_model, low_model,
     from scripts.rl.ppo_policy_update import PPOTransition, sample_action
 
     lower, upper = low_bounds
+    fixed_quat = None
     high_transitions = []
     low_episodes = []
     current_low = []
@@ -193,6 +239,7 @@ def collect_ppo_episode(bridge, high_model, low_model,
         if phase == bridge.DONE:
             break
         if phase == bridge.PICK:
+            fixed_quat = None
             if pending_high is not None or current_low:
                 raise RuntimeError("Previous option has not finished")
             obs = policy_observation(bridge, grasp_mode, "high")
@@ -200,11 +247,29 @@ def collect_ppo_episode(bridge, high_model, low_model,
             pick_xy = decode_action(raw)
             _, info = bridge.begin_pick(torch.as_tensor(pick_xy[None, :], device=bridge.device))
             pending_high = PPOTransition(obs, raw, log_prob, value, 0.0, False)
+            skipped = ("correction_skipped" in info and bool(info["correction_skipped"][0]))
+
             events.append({
-                "event": "pick",
+                "event": "correction_skipped" if skipped else "pick",
                 "pair_index": int(bridge.pair_index[0]),
                 "initialized": bool(info["pick_initialized"][0]),
+                "grasp_verified": bool(info.get(
+                    "grasp_verified", info["pick_initialized"]
+                )[0]),
+                "grasp_attempts": int(info.get(
+                    "grasp_attempts", info["pick_initialized"].long()
+                )[0]),
+                "grasp_retry_count": int(info.get(
+                    "grasp_retry_count", torch.zeros_like(
+                        info["pick_initialized"], dtype=torch.long
+                    )
+                )[0]),
             })
+
+            if skipped:
+                # No low-level action was executed.
+                # Keep the high-level option until terminal settling ends.
+                continue
 
             if not bool(info["pick_initialized"][0]):
                 # Failed scripted pick: no low-level action exists for this option.
@@ -218,7 +283,14 @@ def collect_ppo_episode(bridge, high_model, low_model,
         if phase == bridge.CARRY:
             obs = policy_observation(bridge, grasp_mode, "low")
             raw, value, log_prob = sample_action(low_model, obs)
-            command = decode_low_action(raw, lower, upper)
+            if len(lower) == 4:
+                if fixed_quat is None:
+                    fixed_quat = obs[18:22].copy()
+                command = decode_low_policy_action(
+                    raw, lower, upper, fixed_quat
+                )
+            else:
+                command = decode_low_action(raw, lower, upper)
             root_action = torch.as_tensor(command[None, :], device=bridge.device)
             _, rewards, _, info = bridge.step_low_level(root_action)
             reward = float(rewards[0].item())
@@ -226,16 +298,30 @@ def collect_ppo_episode(bridge, high_model, low_model,
         elif phase == bridge.SETTLE:
             # No new policy action: give delayed settling reward to the most
             # recent real action (and to its high-level pick option).
-            if not current_low:
+            if not current_low and not bool(
+                bridge.terminal_settling[0]
+            ):
                 raise RuntimeError("Settling without any low-level decision")
             root_action = bridge.ex.action.detach().clone()
             _, rewards, _, info = bridge.step_low_level(root_action)
             reward = float(rewards[0].item())
-            current_low[-1].reward += reward
+            if current_low:
+                current_low[-1].reward += reward
         else:
             raise RuntimeError(f"Unknown bridge phase: {phase}")
 
         pending_high.reward += reward
+
+        if "slip_event" in info and bool(info["slip_event"][0]):
+            events.append({
+                "event": "slip",
+                "slipped": True,
+                "pair_index": int(info["pair_index"][0]),
+                "low_steps": int(bridge.low_steps[0]),
+                "reward": reward,
+                "invalid": bool(info["invalid"][0]),
+            })
+
         new_phase = int(bridge.phase[0].item())
         if new_phase in (bridge.PICK, bridge.DONE):
             events.append({
@@ -248,11 +334,14 @@ def collect_ppo_episode(bridge, high_model, low_model,
                 "invalid": bool(info["invalid"][0]),
                 "low_samples": len(current_low),
             })
-            if not current_low:
-                raise RuntimeError("Completed option without low-level actions")
-            current_low[-1].done = True
-            low_episodes.append(current_low)
-            current_low = []
+            if current_low:
+                current_low[-1].done = True
+                low_episodes.append(current_low)
+                current_low = []
+            elif new_phase != bridge.DONE:
+                raise RuntimeError(
+                    "Nonterminal option without low-level actions"
+                )
             pending_high.done = new_phase == bridge.DONE
             high_transitions.append(pending_high)
             pending_high = None
@@ -297,7 +386,11 @@ def train_one_ppo_episode(bridge, high_model, low_model, grasp_mode, low_bounds,
     lower, upper = low_bounds
     (output_dir / "low_action_bounds.json").write_text(
         json.dumps({"contract": VERSION, "action_frame": "robot_root",
-                    "action_order": ["x", "y", "z", "qw", "qx", "qy", "qz", "gripper"],
+                    "action_order": (
+                        ["x", "y", "z", "gripper"]
+                        if len(lower) == 4 else
+                        ["x", "y", "z", "qw", "qx", "qy", "qz", "gripper"]
+                    ),
                     "low": np.asarray(lower).tolist(),
                     "high": np.asarray(upper).tolist()}, indent=2), encoding="utf-8")
     (output_dir / "ppo_update_report.json").write_text(
@@ -322,15 +415,18 @@ def build_parser():
     parser.add_argument("--grasp_mode", choices=["virtual", "physical"], default="physical")
     parser.add_argument("--num_envs", type=int, default=1)
     parser.add_argument("--episodes", type=int, default=1)
-    parser.add_argument("--max_low_steps", type=int, default=1000)
-    parser.add_argument("--max_iterations", type=int, default=5000)
-    parser.add_argument("--settle_seconds", type=float, default=1.0)
-    parser.add_argument("--success_distance", type=float, default=.02)
+    parser.add_argument("--max_low_steps", type=int, default=5000)
+    parser.add_argument("--max_iterations", type=int, default=20000)
+    parser.add_argument("--settle_seconds", type=float, default=0.5)
+    parser.add_argument("--final_settle_seconds", type=float, default=3.0)
+    parser.add_argument("--terminal_settle_seconds", type=float, default=3.0)
+    parser.add_argument("--max_corrections", type=int, default=2)
+    parser.add_argument("--success_distance", type=float, default=.05)
     parser.add_argument("--cloth_x", type=float, default=.5)
     parser.add_argument("--cloth_y", type=float, default=-.05)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--pos_jitter", type=float, default=0.0)
-    parser.add_argument("--yaw_jitter", type=float, default=0.0)
+    parser.add_argument("--pos_jitter", type=float, default=0.03)
+    parser.add_argument("--yaw_jitter", type=float, default=30.0)
     parser.add_argument("--cloth_yaw_deg", type=float, default=0.0)
     parser.add_argument("--cloth_size", type=float, default=.30)
     parser.add_argument("--mesh_refinement", type=float, default=32.)
@@ -342,8 +438,8 @@ def build_parser():
     parser.add_argument("--damping", type=float)
     parser.add_argument("--cloth_friction", type=float)
     parser.add_argument("--cloth_static_friction", type=float)
-    parser.add_argument("--table_friction", type=float)
-    parser.add_argument("--table_static_friction", type=float)
+    parser.add_argument("--table_friction", type=float, default=0.8)
+    parser.add_argument("--table_static_friction", type=float, default=0.85)
     parser.add_argument("--table_length", type=float, default=1.5)
     parser.add_argument("--table_width", type=float, default=.9)
     parser.add_argument("--open_width", type=float, default=.04)
@@ -485,6 +581,10 @@ def main():
                 bridge = HybridPPOBridge(executor, pairs,
                                          success_threshold=args.success_distance,
                                          settle_seconds=args.settle_seconds,
+                                         final_settle_seconds=args.final_settle_seconds,
+                                         terminal_settle_seconds=args.terminal_settle_seconds,
+                                         max_corrections=args.max_corrections,
+                                         retreat_after_release=True,
                                          max_low_steps=args.max_low_steps,
                                          shape_success_fn=shape_success_fn)
                 if args.task == "collect":
@@ -524,7 +624,8 @@ def main():
                     corner_ok = bool(
                         (distances <= args.success_distance).all()
                         and not bool(bridge.invalid[0])
-                        and int(bridge.pair_index[0]) == 1
+                        and int(bridge.initial_pairs_completed[0]) == 2
+                        and int(bridge.phase[0]) == bridge.DONE
                     )
 
                     events = bridge.rollout_events
@@ -539,6 +640,7 @@ def main():
                             for e in events
                         ),
                         "completed": int(bridge.phase[0]) == bridge.DONE,
+                        "correction_count": int(bridge.correction_count[0]),
                         "invalid": bool(bridge.invalid[0]),
                         "corner_success": corner_ok,
                         "shape_success": bool(shape_ok),

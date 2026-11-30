@@ -25,14 +25,15 @@ from stable_baselines3 import PPO
 from scripts.learning.demonstration_dataset import load_episodes, split_episodes
 from scripts.learning.policy_contract import (
     VERSION, HighPolicySpaces, LowPolicySpaces, XY_HIGH, XY_LOW,
-    LOW_ACTION_SIZE, normalize_low_action,
+    LOW_ACTION_SIZE, LOW_POLICY_ACTION_SIZE,
+    LOW_POLICY_ACTION_INDICES, normalize_low_policy_action,
 )
 
 
 def low_action_bounds(train_episodes, position_margin_m=0.05):
     """Calculate root-frame XYZ bounds using TRAINING episodes only.
 
-    Quaternion components and binary gripper have fixed [-1, 1] bounds.
+    Binary gripper has fixed [-1, 1] bounds.
     Stored bounds must be reused unchanged for rollout/PPO decoding.
     """
     commands = np.concatenate([e.low_actions for e in train_episodes], axis=0)
@@ -40,8 +41,8 @@ def low_action_bounds(train_episodes, position_margin_m=0.05):
         raise ValueError("Expected finite low-level IK actions (steps, 8)")
     if position_margin_m <= 0:
         raise ValueError("position_margin_m must be positive")
-    lower = np.full(8, -1.0, dtype=np.float32)
-    upper = np.full(8, +1.0, dtype=np.float32)
+    lower = np.full(LOW_POLICY_ACTION_SIZE, -1.0, dtype=np.float32)
+    upper = np.full(LOW_POLICY_ACTION_SIZE, +1.0, dtype=np.float32)
     lower[:3] = commands[:, :3].min(axis=0) - position_margin_m
     upper[:3] = commands[:, :3].max(axis=0) + position_margin_m
     if np.any(np.abs(commands[:, 3:7]) > 1.0001):
@@ -59,7 +60,7 @@ def _arrays(episodes, level):
         acts = [e.actions for e in episodes]
     elif level == "low":
         obs = [e.low_observations for e in episodes]
-        acts = [e.low_actions for e in episodes]
+        acts = [e.low_actions[:, LOW_POLICY_ACTION_INDICES] for e in episodes]
     else:
         raise ValueError("level must be high or low")
     x, y = np.concatenate(obs), np.concatenate(acts)
@@ -70,7 +71,7 @@ def _arrays(episodes, level):
 
 def _normalized_low(actions, lower, upper):
     # Explicitly reject out-of-workspace data rather than silently clipping labels.
-    return np.stack([normalize_low_action(a, lower, upper) for a in actions])
+    return np.stack([normalize_low_policy_action(a, lower, upper) for a in actions])
 
 
 def _make_model(level, seed, device):
@@ -97,10 +98,8 @@ def _validate(model, x, desired, level, low_bounds=None):
     true_raw = lower + 0.5 * (desired + 1) * (upper - lower)
     pred_raw = lower + 0.5 * (predictions + 1) * (upper - lower)
     pos_rmse = float(np.sqrt(np.mean((pred_raw[:, :3] - true_raw[:, :3]) ** 2)))
-    quat_mae = float(np.mean(np.abs(pred_raw[:, 3:7] - true_raw[:, 3:7])))
-    gripper_accuracy = float(np.mean((pred_raw[:, 7] >= 0) == (true_raw[:, 7] >= 0)))
+    gripper_accuracy = float(np.mean((pred_raw[:, 3] >= 0) == (true_raw[:, 3] >= 0)))
     return pos_rmse, {"position_rmse_m": pos_rmse,
-                      "quaternion_component_mae": quat_mae,
                       "gripper_sign_accuracy": gripper_accuracy}
 
 
@@ -150,7 +149,7 @@ def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
     lvy = (2 * (raw_lvy - lower) / (upper - lower) - 1).astype(np.float32)
     bounds = {"contract": VERSION,
               "action_frame": "robot_root",
-              "action_order": ["x", "y", "z", "qw", "qx", "qy", "qz", "gripper"],
+              "action_order": ["x", "y", "z", "gripper"],
               "low": lower.tolist(), "high": upper.tolist(),
               "position_margin_m": position_margin_m,
               "source": "training episodes only"}
