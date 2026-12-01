@@ -131,7 +131,26 @@ class HybridPPOBridge:
                 kwargs["correction_pairs"] = self.pairs
                 kwargs["correction_threshold"] = self.threshold
 
-        ok, info = self.ex.grasp_corner(source, **kwargs)
+        # A policy pick farther than 3 cm from every cloth point is recorded as a failed
+        # grasp for that environment instead of raising (which ended the whole evaluation run).
+        too_far = torch.zeros_like(active)
+        if hasattr(self.ex, "nodes"):  # real executor (test doubles have no cloth mesh)
+            nodes = self.ex.nodes()
+            nearest = torch.linalg.vector_norm(
+                nodes[:, :, :2] - xy[:, None, :].to(nodes.dtype), dim=-1).min(dim=1).values
+            too_far = active & (nearest > 0.03)
+        if bool(too_far.any()):
+            print(f"[BRIDGE] pick too far from the cloth ({(nearest[too_far] * 1000).tolist()} mm): failed grasp", flush=True)
+            kwargs["pick_xy"] = torch.where(too_far[:, None], self.ex.grasp_target(source)[:, :2], xy)
+            kwargs["active"] = active & ~too_far
+            if "correction" in kwargs:
+                kwargs["correction"] = kwargs["correction"] & ~too_far
+        if bool(kwargs["active"].any()):
+            ok, info = self.ex.grasp_corner(source, **kwargs)
+        else:
+            ok, info = torch.zeros_like(active), {}
+        ok = ok & ~too_far
+        info["pick_too_far"] = too_far
         skipped = info.get(
             "correction_skipped",
             torch.zeros_like(active),
