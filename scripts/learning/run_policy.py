@@ -63,7 +63,48 @@ def _as_numpy(tensor):
 
 
 LOW_VARIANT = {"format": None, "pairs": None, "workspace": None, "lookahead": None}
-TRAJECTORY = []  # per policy step: raw 29-D observation and the 8-D command sent (filled when --trajectory is set)
+HIGH_VARIANT = {"format": None, "pairs": None, "low": None, "high": None}
+PRE_CORRECTION_VIEW = {"path": None, "done": False}
+# When True, the policies see the correction flag as 0 (corrections handled like first folds).
+# The logged trajectory keeps the real flag.
+CORRECTIONS_AS_FIRST = {"on": False}  # capture once, right before the first correction pick
+
+
+def capture_view(path, hold):
+    """Save a GUI viewport capture (needs --viz kit). hold(n) advances the renderer n frames."""
+    try:
+        from omni.kit.viewport.utility import capture_viewport_to_file, get_active_viewport
+        viewport = get_active_viewport()
+        if viewport is None:
+            print("[BC] view not saved: no active viewport (headless?)", flush=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        capture_viewport_to_file(viewport, str(path))
+        hold(30)  # the capture is written by the renderer over the next frames
+        print(f"[BC] view saved: {path}", flush=True)
+    except Exception as exc:
+        print(f"[BC] view not saved: {type(exc).__name__}: {exc}", flush=True)
+
+
+TRAJECTORY = []
+# Per policy step: finger joint applied effort (2), computed effort (2), joint position (2)
+GRIPPER_LOG = {"rows": [], "ids": None, "warned": False}
+
+
+def log_gripper(robot):
+    try:
+        if GRIPPER_LOG["ids"] is None:
+            GRIPPER_LOG["ids"] = list(robot.find_joints("panda_finger_joint.*")[0])
+            print(f"[BC] gripper log joints {GRIPPER_LOG['ids']}", flush=True)
+        ids = GRIPPER_LOG["ids"]
+        d = robot.data
+        row = [float(v) for name in ("applied_torque", "computed_torque", "joint_pos")
+               for v in _as_numpy(getattr(d, name))[0, ids]]
+        GRIPPER_LOG["rows"].append(row)
+    except Exception as exc:
+        if not GRIPPER_LOG["warned"]:
+            print(f"[BC] gripper log failed: {type(exc).__name__}: {exc}", flush=True)
+            GRIPPER_LOG["warned"] = True  # per policy step: raw 29-D observation and the 8-D command sent (filled when --trajectory is set)
 
 
 def load_bc_models(bc_dir, grasp_mode, device="cpu"):
@@ -87,6 +128,17 @@ def load_bc_models(bc_dir, grasp_mode, device="cpu"):
     if LOW_VARIANT["format"] is not None:
         print(f"[BC] command workspace clamp: {data.get('workspace_low')} .. {data.get('workspace_high')}", flush=True)
     low_obs_size = LOW_OBS_SIZE
+    high_obs_size = HIGH_OBS_SIZE
+    HIGH_VARIANT["format"] = data.get("high_policy_format")
+    if HIGH_VARIANT["format"] is not None:
+        from scripts.learning import low_features as lf
+        if HIGH_VARIANT["format"] != lf.HIGH_FORMAT:
+            raise ValueError(f"Unknown high_policy_format {HIGH_VARIANT['format']}")
+        HIGH_VARIANT["pairs"] = [tuple(p) for p in data["high_pairs"]]
+        HIGH_VARIANT["low"] = np.asarray(data["high_low"], dtype=np.float32)
+        HIGH_VARIANT["high"] = np.asarray(data["high_high"], dtype=np.float32)
+        high_obs_size = lf.HIGH_FEATURE_SIZE
+        print(f"[BC] high-level variant {HIGH_VARIANT['format']}", flush=True)
     if LOW_VARIANT["format"] is not None:
         from scripts.learning import low_features as lf
         LOW_VARIANT["lookahead"] = data.get("lookahead_steps")
@@ -97,7 +149,7 @@ def load_bc_models(bc_dir, grasp_mode, device="cpu"):
 
     models = {}
     for level, expected_obs, expected_act in (
-        ("high", HIGH_OBS_SIZE, 2), ("low", low_obs_size, len(low))
+        ("high", high_obs_size, 2), ("low", low_obs_size, len(low))
     ):
         path = bc_dir / (level + "_bc_ppo.zip")
         model = PPO.load(path, device=device)
@@ -145,12 +197,29 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
     for _ in range(max_iterations):
         phase = int(bridge.phase[0].item())
         if phase == bridge.DONE:
+            if PRE_CORRECTION_VIEW["path"] is not None and not PRE_CORRECTION_VIEW["done"]:
+                # No correction happened: the first picture is the state after both pairs were placed
+                capture_view(PRE_CORRECTION_VIEW["path"], bridge.ex.hold)
+                PRE_CORRECTION_VIEW["done"] = True
             break
         if phase == bridge.PICK:
+            if (PRE_CORRECTION_VIEW["path"] is not None and not PRE_CORRECTION_VIEW["done"]
+                    and int(bridge.correction_count[0]) > 0):
+                # Both pairs placed and the fold check failed: capture before the first re-grasp
+                capture_view(PRE_CORRECTION_VIEW["path"], bridge.ex.hold)
+                PRE_CORRECTION_VIEW["done"] = True
             fixed_quat = None
             obs = policy_observation(bridge, grasp_mode, "high")
-            output, _ = high_model.predict(obs, deterministic=True)
-            pick_xy = decode_action(output)
+            if CORRECTIONS_AS_FIRST["on"]:
+                obs = obs.copy(); obs[-1] = 0.0  # last high-level entry = correction flag
+            if HIGH_VARIANT["format"] is not None:
+                from scripts.learning import low_features as lf
+                output, _ = high_model.predict(lf.encode_high_features(obs, HIGH_VARIANT["pairs"])[0], deterministic=True)
+                raw = HIGH_VARIANT["low"] + 0.5 * (np.clip(output, -1, 1) + 1) * (HIGH_VARIANT["high"] - HIGH_VARIANT["low"])
+                pick_xy = lf.decode_high_action(obs, raw, HIGH_VARIANT["pairs"])
+            else:
+                output, _ = high_model.predict(obs, deterministic=True)
+                pick_xy = decode_action(output)
             source = bridge.pairs[int(bridge.pair_index[0])][0]
             source_tensor = torch.tensor([source], device=bridge.device)
             reference_xy = _as_numpy(bridge.ex.grasp_target(source_tensor))[0, :2]
@@ -189,7 +258,10 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
                         fixed_quat = obs[18:22].copy()
                         if [tuple(p) for p in bridge.pairs] != LOW_VARIANT["pairs"]:
                             raise ValueError("Bridge goal pairs differ from the trained low-level policy")
-                    features = lf.encode_features(obs, LOW_VARIANT["pairs"])[0]
+                    policy_obs = obs
+                    if CORRECTIONS_AS_FIRST["on"]:
+                        policy_obs = obs.copy(); policy_obs[28] = 0.0  # low-level correction flag
+                    features = lf.encode_features(policy_obs, LOW_VARIANT["pairs"])[0]
                     output, _ = low_model.predict(features, deterministic=True)
                     if LOW_VARIANT["format"] == lf.LOOKAHEAD_FORMAT:
                         raw = lower + 0.5 * (np.clip(output, -1, 1) + 1) * (upper - lower)
@@ -215,6 +287,7 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
                     command = decode_low_action(output, lower, upper)
                 root_action = torch.as_tensor(command[None, :], device=bridge.device)
                 TRAJECTORY.append(np.concatenate([obs, command]).astype(np.float32))
+                log_gripper(bridge.ex.robot)
             _, reward, _, info = bridge.step_low_level(root_action)
 
             if "slip_event" in info and bool(info["slip_event"][0]):
@@ -322,7 +395,7 @@ def collect_ppo_episode(bridge, high_model, low_model,
             continue
 
         if phase == bridge.CARRY:
-            if LOW_VARIANT["format"] is not None:
+            if globals().get("LOW_VARIANT", {}).get("format") is not None:  # tests load this function alone
                 raise NotImplementedError("PPO collection does not support the delta_clothframe_v1 low-level variant yet")
             obs = policy_observation(bridge, grasp_mode, "low")
             raw, value, log_prob = sample_action(low_model, obs)
@@ -492,8 +565,18 @@ def build_parser():
     parser.add_argument("--gripper_effort", type=float, default=70.)
     parser.add_argument("--retries", type=int, default=1)
     parser.add_argument("--oracle_pick", action="store_true")
+    parser.add_argument("--gripper_hold_stiffness", type=float, default=None,
+                        help="Raise finger stiffness to this value [N/m] only after the fingers have closed")
+    parser.add_argument("--gripper_stiffness", type=float, default=500.0,
+                        help="Finger drive stiffness [N/m]; squeeze force ~= stiffness x remaining finger travel (500 -> ~1.4 N)")
+    parser.add_argument("--video_dir", type=Path, default=None,
+                        help="Record an MP4 of the evaluation episode into this folder (needs --viz kit)")
     parser.add_argument("--trajectory", type=Path, default=None,
                         help="Save per-step low-level observations (29) and commands (8) of the evaluation episode (.npy)")
+    parser.add_argument("--corrections_as_first", action="store_true",
+                        help="Policies see corrections as first folds (correction flag cleared in their inputs)")
+    parser.add_argument("--pre_correction_view", type=Path, default=None,
+                        help="Save a GUI viewport capture right before the first correction re-grasp (needs --viz kit)")
     parser.add_argument("--final_view", type=Path, default=None,
                         help="Save a GUI viewport capture (PNG) when the evaluation episode ends (needs --viz kit)")
     parser.add_argument("--shape_iou_threshold", type=float, default=0.75)
@@ -561,7 +644,7 @@ def main():
             dynamic_friction=args.table_friction, restitution=0., friction_combine_mode="min")
     configure_fold_cfg(cfg, 1, grasp_mode=args.grasp_mode, open_width=args.open_width,
                        finger_friction=args.finger_friction, finger_static_friction=args.finger_static_friction,
-                       gripper_effort=args.gripper_effort)
+                       gripper_effort=args.gripper_effort, gripper_stiffness=args.gripper_stiffness)
     table_top = float(cfg.scene.table.init_state.pos[2]) + 1.05 / 2
     # Fixed GUI camera (same view as scripts/grasp/grasp_cloth_corner.py) so every run's
     # final view capture looks at the cloth instead of the default empty view.
@@ -569,6 +652,24 @@ def main():
     cfg.viewer.eye = (1.05, 0.55, 0.55)
     cfg.viewer.lookat = (0.45, -0.05, 0.03)
     cfg.sim.default_visualizer_cfg = VisualizerCfg(eye=cfg.viewer.eye, lookat=cfg.viewer.lookat)
+
+    if args.video_dir is not None:
+        # Same recorder setup as scripts/grasp/rectangular_fold_demo.py (~30 FPS, real-time playback),
+        # but every run is saved (success or not).
+        from isaaclab.envs.utils.video_recorder_cfg import VideoRecorderCfg
+        from isaaclab_visualizers.kit import KitVisualizerCfg
+        stride = max(1, round(1.0 / (30 * cfg.sim.dt)))
+        fps = max(1, round(1.0 / (stride * cfg.sim.dt)))
+        args.enable_cameras = True
+        args.visualizer = ["kit"]
+        cfg.sim.visualizer_cfgs = [KitVisualizerCfg(eye=cfg.viewer.eye, lookat=cfg.viewer.lookat,
+                                                    window_width=640, window_height=480)]
+        args.video_dir.mkdir(parents=True, exist_ok=True)
+        cfg.video_recorders = [VideoRecorderCfg(
+            source="visualizer:kit", output_dir=str(args.video_dir),
+            output_filename_prefix=f"seed{args.seed}", fps=fps, frame_stride=stride,
+            video_length=sys.maxsize)]
+        print(f"[BC] recording {fps} FPS video to {args.video_dir}", flush=True)
 
     with launch_simulation(cfg, args):
         env = gym.make("Isaac-Lift-Cloth-Franka", cfg=cfg)
@@ -579,6 +680,10 @@ def main():
                     env, grasp_mode=args.grasp_mode, table_z=table_top,
                     cloth_thickness=args.cloth_thickness, open_width=args.open_width,
                     press_depth=args.press_depth, retries=args.retries)
+                executor.grip_close_stiffness = args.gripper_stiffness
+                executor.grip_hold_stiffness = args.gripper_hold_stiffness
+                if args.gripper_hold_stiffness is not None:
+                    print(f"[BC] gripper: close at {args.gripper_stiffness} N/m, hold at {args.gripper_hold_stiffness} N/m", flush=True)
                 executor.hold(120)
 
                 if start_yaw != 0.0:
@@ -741,6 +846,10 @@ def main():
                         minibatch_size=args.ppo_minibatch_size)
                     print("PPO_SINGLE_EPISODE " + json.dumps(stats, ensure_ascii=False), flush=True)
                 else:
+                    PRE_CORRECTION_VIEW["path"] = args.pre_correction_view
+                    CORRECTIONS_AS_FIRST["on"] = bool(args.corrections_as_first)
+                    if args.corrections_as_first:
+                        print("[BC] corrections handled as first folds (correction flag cleared for the policies)", flush=True)
                     result = run_episode(bridge, high_model, low_model,
                                          args.grasp_mode, (lower, upper),
                                          max_iterations=args.max_iterations,
@@ -755,23 +864,15 @@ def main():
                     result["shape_metrics"] = shape_metrics
                     result["success"] = bool(result["success"] and shape_ok)
                     print("BC_EVAL " + json.dumps(result, ensure_ascii=False), flush=True)
+                    if args.final_view is not None:
+                        capture_view(args.final_view, executor.hold)
                     if args.trajectory is not None and TRAJECTORY:
                         args.trajectory.parent.mkdir(parents=True, exist_ok=True)
                         np.save(args.trajectory, np.stack(TRAJECTORY))
+                        if GRIPPER_LOG["rows"] and len(GRIPPER_LOG["rows"]) == len(TRAJECTORY):
+                            np.save(args.trajectory.with_name(args.trajectory.stem + "_gripper.npy"),
+                                    np.asarray(GRIPPER_LOG["rows"], dtype=np.float32))
                         print(f"[BC] trajectory: {args.trajectory} ({len(TRAJECTORY)} steps)", flush=True)
-                    if args.final_view is not None:
-                        try:
-                            from omni.kit.viewport.utility import capture_viewport_to_file, get_active_viewport
-                            viewport = get_active_viewport()
-                            if viewport is None:
-                                print("[BC] final view not saved: no active viewport (headless?)", flush=True)
-                            else:
-                                args.final_view.parent.mkdir(parents=True, exist_ok=True)
-                                capture_viewport_to_file(viewport, str(args.final_view))
-                                executor.hold(30)  # the capture is written by the renderer over the next frames
-                                print(f"[BC] final view: {args.final_view}", flush=True)
-                        except Exception as exc:
-                            print(f"[BC] final view not saved: {type(exc).__name__}: {exc}", flush=True)
                 executor.release_all()
         finally:
             env.close()

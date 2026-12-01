@@ -78,8 +78,14 @@ def _normalized_low(actions, lower, upper):
     return np.stack([normalize_low_policy_action(a, lower, upper) for a in actions])
 
 
-def _make_model(level, seed, device, low_obs_size=None):
+HIGH_SCALE = None  # set when the high-level cloth-frame variant is used (metres per normalized unit)
+
+
+def _make_model(level, seed, device, low_obs_size=None, high_obs_size=None):
     env = HighPolicySpaces() if level == "high" else LowPolicySpaces()
+    if level == "high" and high_obs_size is not None:
+        import gymnasium as gym
+        env.observation_space = gym.spaces.Box(-np.inf, np.inf, (high_obs_size,), np.float32)
     if level == "low" and low_obs_size is not None:
         import gymnasium as gym
         env.observation_space = gym.spaces.Box(-np.inf, np.inf, (low_obs_size,), np.float32)
@@ -117,7 +123,7 @@ def _validate(model, x, desired, level, low_bounds=None, low_format=None, grippe
 
     predictions = np.concatenate(predictions_list, axis=0)
     if level == "high":
-        scale = (XY_HIGH - XY_LOW) / 2
+        scale = HIGH_SCALE if HIGH_SCALE is not None else (XY_HIGH - XY_LOW) / 2
         rmse = float(np.sqrt(np.mean(((predictions - desired) * scale) ** 2)))
         return rmse, {"coordinate_rmse_m": rmse}
     if low_format is not None:
@@ -167,7 +173,8 @@ def _dataset_hash(*arrays):
 
 def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
           validation_fraction=0.2, position_margin_m=0.05, resume=False,
-          low_format=None, gripper_open_weight=1.0, lookahead_steps=30):
+          low_format=None, gripper_open_weight=1.0, lookahead_steps=30, open_early_steps=0,
+          high_format=None):
     """Train separate PPO actors using BC; keep existing 4-D BC files untouched."""
     if epochs < 1 or batch_size < 1:
         raise ValueError("epochs and batch_size must be positive")
@@ -182,6 +189,22 @@ def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
     # not used to expand bounds (which would leak validation information).
     hx, hy = _arrays(train_set, "high")
     hvx, hvy = _arrays(val_set, "high")
+    high_bounds = None
+    if high_format is not None:
+        global HIGH_SCALE
+        from scripts.learning import low_features as lf
+        from scripts.learning.policy_contract import decode_action as _decode_pick
+        if high_format != lf.HIGH_FORMAT:
+            raise ValueError(f"Unknown high_format {high_format}")
+        hraw = lf.encode_high_actions(hx, np.stack([_decode_pick(a) for a in hy]), PAIRS)
+        hvraw = lf.encode_high_actions(hvx, np.stack([_decode_pick(a) for a in hvy]), PAIRS)
+        h_lo = (hraw.min(axis=0) - 0.02).astype(np.float32)
+        h_hi = (hraw.max(axis=0) + 0.02).astype(np.float32)
+        hx, hvx = lf.encode_high_features(hx, PAIRS), lf.encode_high_features(hvx, PAIRS)
+        hy = (2 * (hraw - h_lo) / (h_hi - h_lo) - 1).astype(np.float32)
+        hvy = (2 * (hvraw - h_lo) / (h_hi - h_lo) - 1).astype(np.float32)
+        HIGH_SCALE = (h_hi - h_lo) / 2
+        high_bounds = (h_lo, h_hi)
     lx, raw_ly = _arrays(train_set, "low")
     lvx, raw_lvy = _arrays(val_set, "low")
     ly = _normalized_low(raw_ly, lower, upper)
@@ -198,8 +221,20 @@ def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
             obs = np.concatenate([e.low_observations for e in eps])
             cmds = np.concatenate([e.low_actions for e in eps])
             if low_format == lf.LOOKAHEAD_FORMAT:
-                targets = [lf.encode_lookahead(e.low_observations, e.low_actions, PAIRS, lookahead_steps,
-                                               lf.segment_ids(e.low_observations, e.low_actions)) for e in eps]
+                targets = []
+                for e in eps:
+                    seg = lf.segment_ids(e.low_observations, e.low_actions)
+                    t_ = lf.encode_lookahead(e.low_observations, e.low_actions, PAIRS, lookahead_steps, seg)
+                    if open_early_steps > 0:
+                        # Label the last steps before the demo's first opening as "open" too, so that
+                        # "arrived near the release point" is a region to learn, not a single step.
+                        opens = np.where((e.low_observations[:, 22] < 0) & (e.low_actions[:, 7] > 0))[0]
+                        for t in opens:
+                            first = t
+                            while first > 0 and t - first < open_early_steps and seg[first - 1] == seg[t]:
+                                first -= 1
+                            t_[first:t, 3] = 1.0
+                    targets.append(t_)
                 return lf.encode_features(obs, PAIRS), np.concatenate(targets)
             return lf.encode_features(obs, PAIRS), lf.encode_actions(obs, cmds, PAIRS)
 
@@ -224,10 +259,14 @@ def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
               "low": lower.tolist(), "high": upper.tolist(),
               "position_margin_m": position_margin_m,
               "source": "training episodes only"}
+    if high_bounds is not None:
+        bounds.update({"high_policy_format": high_format, "high_pairs": [list(p) for p in PAIRS],
+                       "high_low": high_bounds[0].tolist(), "high_high": high_bounds[1].tolist()})
     if low_format is not None:
         bounds.update({"workspace_low": workspace[0].tolist(), "workspace_high": workspace[1].tolist(),
                        "low_policy_format": low_format, "pairs": [list(p) for p in PAIRS],
                        "lookahead_steps": lookahead_steps if low_format == "lookahead_clothframe_v1" else None,
+                       "open_early_steps": open_early_steps,
                        "action_order": (["x_cloth_ahead", "y_cloth_ahead", "z_ahead", "gripper"]
                                         if low_format == "lookahead_clothframe_v1"
                                         else ["dx_cloth", "dy_cloth", "dz", "gripper"]),
@@ -297,7 +336,8 @@ def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
         ("high", hx, hy, hvx, hvy, "high_bc_ppo"),
         ("low", lx, ly, lvx, lvy, "low_bc_ppo"),
     ]:
-        model = _make_model(level, seed, device, low_obs_size if level == "low" else None)
+        model = _make_model(level, seed, device, low_obs_size if level == "low" else None,
+                            hx.shape[1] if (level == "high" and high_format is not None) else None)
         model.cloth_contract = VERSION
         model.cloth_policy_level = level
         model.cloth_training_modes = sorted({e.mode for e in train_set})
@@ -441,6 +481,10 @@ def main():
                         help="Drop holds moving less than this per step [mm] (with --drop_idle_seconds)")
     parser.add_argument("--drop_idle_seconds", type=float, default=2.0,
                         help="Minimum hold length to drop [s]")
+    parser.add_argument("--high_format", choices=["clothframe_high_v1"], default=None,
+                        help="High-level variant: pick XY learned relative to the picked corner (cloth frame)")
+    parser.add_argument("--open_early_steps", type=int, default=0,
+                        help="lookahead_clothframe_v1: also label this many steps before the demo's opening as 'open'")
     parser.add_argument("--lookahead_steps", type=int, default=30,
                         help="lookahead_clothframe_v1: target = command this many steps ahead (30 = 0.25 s)")
     parser.add_argument("--low_format", choices=["delta_clothframe_v1", "lookahead_clothframe_v1"], default=None,
@@ -464,6 +508,7 @@ def main():
         "low_format": args.low_format,
         "gripper_open_weight": args.gripper_open_weight,
         "lookahead_steps": args.lookahead_steps if args.low_format == "lookahead_clothframe_v1" else None,
+        "open_early_steps": args.open_early_steps,
     }, indent=2), encoding="utf-8")
     (args.output / "rejected_episodes.json").write_text(
         json.dumps(rejected, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -482,7 +527,9 @@ def main():
                        position_margin_m=args.position_margin_m,
                        resume=args.resume, low_format=args.low_format,
                        gripper_open_weight=args.gripper_open_weight,
-                       lookahead_steps=args.lookahead_steps)
+                       lookahead_steps=args.lookahead_steps,
+                       open_early_steps=args.open_early_steps,
+                       high_format=args.high_format)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps({"high_checkpoint": result["high"]["checkpoint"],

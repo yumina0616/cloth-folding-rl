@@ -124,3 +124,59 @@ def decode_lookahead(obs, raw_target, pairs, k):
     target = np.array([xy[0], xy[1], raw[2]])
     prev = obs2[0, 15:18]
     return (prev + (target - prev) / k).astype(np.float32), (1.0 if raw[3] >= 0 else -1.0)
+
+
+# ---------------------------------------------------------------------------
+# High-level variant "clothframe_high_v1" (opt-in). Same observation information, expressed relative to
+# the corner the current pair picks (origin) and rotated like the low-level frame (x from the first pair's
+# destination corner to the second's). Label = pick XY in this frame. No extra information is added:
+# the demo's grasp point is NOT an input; the policy still learns where near the corner to grasp.
+# Raw 33-D high observation: corners 0:12, goals 12:28, mode 28:30, pair one-hot 30:32, correction 32.
+HIGH_FORMAT = "clothframe_high_v1"
+HIGH_FEATURE_SIZE = 15  # corners in frame (12), pair one-hot (2), correction (1)
+
+
+def _high_corners_world(obs):
+    # The 33-D high observation stores corners NORMALIZED (policy_contract.encode_observation):
+    # xy in [-1, 1] over the XY workspace, z divided by 0.3. Convert back to metres.
+    from scripts.learning.policy_contract import XY_HIGH, XY_LOW
+    corners = obs[:, :12].reshape(-1, 4, 3).copy()
+    corners[:, :, :2] = XY_LOW + (corners[:, :, :2] + 1) * 0.5 * (XY_HIGH - XY_LOW)
+    corners[:, :, 2] *= 0.3
+    return corners
+
+
+def _high_frame(obs, pairs):
+    corners = _high_corners_world(obs)
+    pair_index = np.argmax(obs[:, 30:32], axis=1)
+    sources = np.array([pairs[0][0], pairs[1][0]])
+    destinations = np.array([pairs[0][1], pairs[1][1]])
+    origin = corners[np.arange(len(obs)), sources[pair_index], :2]
+    axis = corners[:, destinations[1], :2] - corners[:, destinations[0], :2]
+    theta = np.arctan2(axis[:, 1], axis[:, 0])
+    return origin, np.cos(theta), np.sin(theta)
+
+
+def encode_high_features(obs, pairs):
+    obs = np.atleast_2d(np.asarray(obs, dtype=np.float64))
+    origin, c, s = _high_frame(obs, pairs)
+    corners = _high_corners_world(obs)
+    parts = []
+    for k in range(4):
+        parts += [_to_frame(corners[:, k, :2], origin, c, s), corners[:, k, 2:3]]
+    parts += [obs[:, 30:33]]
+    out = np.concatenate(parts, axis=1).astype(np.float32)
+    assert out.shape[1] == HIGH_FEATURE_SIZE
+    return out
+
+
+def encode_high_actions(obs, pick_world_xy, pairs):
+    obs = np.atleast_2d(np.asarray(obs, dtype=np.float64))
+    origin, c, s = _high_frame(obs, pairs)
+    return _to_frame(np.atleast_2d(pick_world_xy), origin, c, s).astype(np.float32)
+
+
+def decode_high_action(obs, raw_xy, pairs):
+    obs2 = np.atleast_2d(np.asarray(obs, dtype=np.float64))
+    origin, c, s = _high_frame(obs2, pairs)
+    return (_rotate_from_frame(np.atleast_2d(raw_xy).astype(np.float64), c, s) + origin)[0].astype(np.float32)

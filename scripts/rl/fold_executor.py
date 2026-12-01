@@ -33,6 +33,7 @@ Typical use (see run_executor_smoke.py):
 from __future__ import annotations
 
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -93,7 +94,7 @@ def filter_gripper_contacts_all_envs(env, env_ids=None):
 
 
 def configure_fold_cfg(cfg, num_envs, *, grasp_mode="physical", open_width=0.04, finger_friction=1.5,
-                       finger_static_friction=2.0, gripper_effort=70.0):
+                       finger_static_friction=2.0, gripper_effort=70.0, gripper_stiffness=500.0):
     """Task settings the fold needs, copied from rectangular_fold_demo.py. Cloth/table material is left to the caller."""
     import isaaclab.sim as sim_utils
     from isaaclab.managers import EventTermCfg
@@ -117,7 +118,7 @@ def configure_fold_cfg(cfg, num_envs, *, grasp_mode="physical", open_width=0.04,
             static_friction=finger_static_friction, dynamic_friction=finger_friction,
             restitution=0.0, friction_combine_mode="max")
         cfg.scene.robot.actuators["panda_hand"].joint_effort_limit = gripper_effort
-        cfg.scene.robot.actuators["panda_hand"].stiffness = 500.0
+        cfg.scene.robot.actuators["panda_hand"].stiffness = gripper_stiffness  # squeeze ~= stiffness x finger travel left
         cfg.scene.robot.actuators["panda_hand"].damping = 100.0
     cfg.events.reset_robot_arm_joints.params["position_range"] = (1.0, 1.0)
     cfg.curriculum.gravity = None
@@ -167,6 +168,8 @@ class BatchedFoldExecutor:
         self.close_lift = close_lift
         self.pinch_jaw_shift = pinch_jaw_shift
         self.free_speed = free_speed
+        self.grip_close_stiffness = 500.0  # must match configure_fold_cfg(gripper_stiffness=...)
+        self.grip_hold_stiffness = None    # None: keep the closing stiffness while holding
         self.grasp_settle_steps = math.ceil(grasp_settle_s / dt)
         self.check_lift, self.check_lift_steps = check_lift, max(1, math.ceil(check_lift_s / dt))
         self.check_hold_steps = math.ceil(check_hold_s / dt)
@@ -514,13 +517,38 @@ class BatchedFoldExecutor:
             self.step()
         return torch.linalg.vector_norm(self.tcp() - goal, dim=-1) * active
 
+    def _set_finger_stiffness(self, value, active):
+        """Finger drive stiffness [N/m] for the active environments (driven joint panda_finger_joint1)."""
+        ids = torch.nonzero(active).flatten()
+        if len(ids) == 0:
+            return
+        joint = self.robot.find_joints("panda_finger_joint1")[0]
+        values = torch.full((len(ids), len(joint)), float(value), device=self.device)
+        self.robot.write_joint_stiffness_to_sim_index(stiffness=values, joint_ids=joint, env_ids=ids)
+
     def set_gripper(self, closed, active=None):
-        """Open/close in active environments. Returns the finger gap per environment after it (N,) [m]."""
+        """Open/close in active environments. Returns the finger gap per environment after it (N,) [m].
+
+        If grip_hold_stiffness is set, the fingers CLOSE with grip_close_stiffness (as in the demos, so the
+        cloth is not pushed out by a fast close) and the stiffness is raised only after they have closed.
+        """
         active = self._mask(active)
+        if self.grip_hold_stiffness is not None:
+            self._set_finger_stiffness(self.grip_close_stiffness, active)
         # BinaryJointPositionAction: negative = close, positive = open
         command = torch.full_like(self.action[:, 7], -1.0 if closed else 1.0)
         self.action[:, 7] = torch.where(active, command, self.action[:, 7])
         self.hold(max(60, math.ceil(1.0 / self.base.physics_dt)))
+        if closed and self.grip_hold_stiffness is not None:
+            # Raise gradually (0.5 s): a sudden jump squeezes the cloth out of the fingers
+            steps = max(1, math.ceil(0.5 / self.base.physics_dt))
+            for k in range(1, steps + 1):
+                value = self.grip_close_stiffness + (self.grip_hold_stiffness - self.grip_close_stiffness) * k / steps
+                self._set_finger_stiffness(value, active)
+                self.hold(1)
+            if os.environ.get("FOLD_DEBUG_GRASP"):
+                fj = self.robot.find_joints("panda_finger_joint.*")[0]
+                print(f"[GRASPDBG] after stiffness raise: finger gap {float(as_tensor(self.robot.data.joint_pos)[0, fj].sum())*1000:.1f} mm", flush=True)
         finger_ids = self.robot.find_joints("panda_finger_joint.*")[0]
         return as_tensor(self.robot.data.joint_pos)[:, finger_ids].sum(dim=-1)
 
@@ -688,13 +716,23 @@ class BatchedFoldExecutor:
             touch[:, 2] += -self.press_depth if self.physical else TOUCH_HEIGHT
             reach_error = self.move(touch, max(1, round(180 / speed)), trying,
                                     max_wait=60 if self.physical else 1200)
+            if os.environ.get("FOLD_DEBUG_GRASP"):
+                fj = self.robot.find_joints("panda_finger_joint.*")[0]
+                print(f"[GRASPDBG] after descend: tcp-touch z {(float((self.tcp()-touch)[0,2])*1000):.1f} mm, "
+                      f"finger gap {float(as_tensor(self.robot.data.joint_pos)[0, fj].sum())*1000:.1f} mm", flush=True)
             if self.physical and self.close_lift > 0:
                 lifted = self.tcp().clone()
                 lifted[:, 2] += self.close_lift
                 self.move(lifted, max(1, round(60 / speed)), trying, max_wait=60)
             # Stop checking before closing the fingers.
             self._correction_check = None
+            if os.environ.get("FOLD_DEBUG_GRASP"):
+                fj = self.robot.find_joints("panda_finger_joint.*")[0]
+                print(f"[GRASPDBG] before close: tcp-touch z {(float((self.tcp()-touch)[0,2])*1000):.1f} mm, "
+                      f"finger gap {float(as_tensor(self.robot.data.joint_pos)[0, fj].sum())*1000:.1f} mm", flush=True)
             self.set_gripper(True, trying)
+            if os.environ.get("FOLD_DEBUG_GRASP"):
+                print(f"[GRASPDBG] after close: finger gap {float(as_tensor(self.robot.data.joint_pos)[0, fj].sum())*1000:.1f} mm", flush=True)
 
             attached = torch.zeros(n, dtype=torch.bool, device=self.device)
             corner = self.corners()[torch.arange(n, device=self.device), source]
