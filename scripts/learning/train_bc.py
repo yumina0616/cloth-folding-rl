@@ -31,6 +31,9 @@ from scripts.learning.policy_contract import (
 )
 
 
+PAIRS = ((1, 0), (2, 3))  # every collected demonstration uses these goal pairs (checked in main)
+
+
 def low_action_bounds(train_episodes, position_margin_m=0.05):
     """Calculate root-frame XYZ bounds using TRAINING episodes only.
 
@@ -75,8 +78,11 @@ def _normalized_low(actions, lower, upper):
     return np.stack([normalize_low_policy_action(a, lower, upper) for a in actions])
 
 
-def _make_model(level, seed, device):
+def _make_model(level, seed, device, low_obs_size=None):
     env = HighPolicySpaces() if level == "high" else LowPolicySpaces()
+    if level == "low" and low_obs_size is not None:
+        import gymnasium as gym
+        env.observation_space = gym.spaces.Box(-np.inf, np.inf, (low_obs_size,), np.float32)
     return PPO(
         "MlpPolicy", env, seed=seed, device=device,
         n_steps=32, batch_size=32, learning_rate=3e-4,
@@ -85,7 +91,7 @@ def _make_model(level, seed, device):
     )
 
 
-def _validate(model, x, desired, level, low_bounds=None):
+def _validate(model, x, desired, level, low_bounds=None, low_format=None, gripper_open_weight=1.0):
     model.policy.set_training_mode(False)
     predictions_list = []
     validation_batch_size = 4096
@@ -114,6 +120,19 @@ def _validate(model, x, desired, level, low_bounds=None):
         scale = (XY_HIGH - XY_LOW) / 2
         rmse = float(np.sqrt(np.mean(((predictions - desired) * scale) ** 2)))
         return rmse, {"coordinate_rmse_m": rmse}
+    if low_format is not None:
+        scale = (np.asarray(low_bounds[1], dtype=np.float32) - np.asarray(low_bounds[0], dtype=np.float32)) / 2
+        err = predictions - desired
+        w = np.ones_like(err)
+        w[:, 3] = np.where(desired[:, 3] > 0, gripper_open_weight, 1.0)
+        score = float(np.mean(w * err ** 2))
+        open_true = desired[:, 3] > 0
+        open_pred = predictions[:, 3] >= 0
+        delta_rmse = float(np.sqrt(np.mean((err[:, :3] * scale[:3]) ** 2)))
+        return score, {"weighted_loss": score, "delta_rmse_m": delta_rmse,
+                       "gripper_sign_accuracy": float(np.mean(open_true == open_pred)),
+                       "open_recall": float(np.mean(open_pred[open_true])) if open_true.any() else None,
+                       "open_precision": float(np.mean(open_true[open_pred])) if open_pred.any() else None}
     lower, upper = low_bounds
     # Evaluate in physical units for XYZ and separately for rotation/gripper.
     true_raw = lower + 0.5 * (desired + 1) * (upper - lower)
@@ -147,7 +166,8 @@ def _dataset_hash(*arrays):
 
 
 def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
-          validation_fraction=0.2, position_margin_m=0.05, resume=False):
+          validation_fraction=0.2, position_margin_m=0.05, resume=False,
+          low_format=None, gripper_open_weight=1.0, lookahead_steps=30):
     """Train separate PPO actors using BC; keep existing 4-D BC files untouched."""
     if epochs < 1 or batch_size < 1:
         raise ValueError("epochs and batch_size must be positive")
@@ -168,12 +188,50 @@ def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
     # Validation labels can fall outside [-1,1]. Keep the true value to
     # measure extrapolation error, but normalization is only linear here.
     lvy = (2 * (raw_lvy - lower) / (upper - lower) - 1).astype(np.float32)
+    low_obs_size = None
+    if low_format is not None:
+        from scripts.learning import low_features as lf
+        if low_format not in (lf.FORMAT, lf.LOOKAHEAD_FORMAT):
+            raise ValueError(f"Unknown low_format {low_format}")
+
+        def delta_arrays(eps):
+            obs = np.concatenate([e.low_observations for e in eps])
+            cmds = np.concatenate([e.low_actions for e in eps])
+            if low_format == lf.LOOKAHEAD_FORMAT:
+                targets = [lf.encode_lookahead(e.low_observations, e.low_actions, PAIRS, lookahead_steps,
+                                               lf.segment_ids(e.low_observations, e.low_actions)) for e in eps]
+                return lf.encode_features(obs, PAIRS), np.concatenate(targets)
+            return lf.encode_features(obs, PAIRS), lf.encode_actions(obs, cmds, PAIRS)
+
+        workspace = (lower[:3].copy(), upper[:3].copy())  # absolute command range of training + margin
+        lx, raw_ly = delta_arrays(train_set)
+        lvx, raw_lvy = delta_arrays(val_set)
+        if low_format == lf.LOOKAHEAD_FORMAT:
+            lower = np.r_[raw_ly[:, :3].min(axis=0) - 0.02, -1.0].astype(np.float32)
+            upper = np.r_[raw_ly[:, :3].max(axis=0) + 0.02, 1.0].astype(np.float32)
+            ly = (2 * (raw_ly - lower) / (upper - lower) - 1).astype(np.float32)
+            lvy = (2 * (raw_lvy - lower) / (upper - lower) - 1).astype(np.float32)
+        else:
+            scale = np.ones(4, dtype=np.float32)
+            scale[:3] = np.abs(raw_ly[:, :3]).max(axis=0) * 1.2
+            lower, upper = -scale, scale
+            ly = (raw_ly / scale).astype(np.float32)
+            lvy = (raw_lvy / scale).astype(np.float32)
+        low_obs_size = lf.FEATURE_SIZE
     bounds = {"contract": VERSION,
               "action_frame": "robot_root",
               "action_order": ["x", "y", "z", "gripper"],
               "low": lower.tolist(), "high": upper.tolist(),
               "position_margin_m": position_margin_m,
               "source": "training episodes only"}
+    if low_format is not None:
+        bounds.update({"workspace_low": workspace[0].tolist(), "workspace_high": workspace[1].tolist(),
+                       "low_policy_format": low_format, "pairs": [list(p) for p in PAIRS],
+                       "lookahead_steps": lookahead_steps if low_format == "lookahead_clothframe_v1" else None,
+                       "action_order": (["x_cloth_ahead", "y_cloth_ahead", "z_ahead", "gripper"]
+                                        if low_format == "lookahead_clothframe_v1"
+                                        else ["dx_cloth", "dy_cloth", "dz", "gripper"]),
+                       "gripper_open_weight": gripper_open_weight})
     checkpoint_dir = output / "checkpoints"
     settings_path = output / "bc_training_config.json"
 
@@ -239,7 +297,7 @@ def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
         ("high", hx, hy, hvx, hvy, "high_bc_ppo"),
         ("low", lx, ly, lvx, lvy, "low_bc_ppo"),
     ]:
-        model = _make_model(level, seed, device)
+        model = _make_model(level, seed, device, low_obs_size if level == "low" else None)
         model.cloth_contract = VERSION
         model.cloth_policy_level = level
         model.cloth_training_modes = sorted({e.mode for e in train_set})
@@ -310,13 +368,23 @@ def train(episodes, output, *, epochs=100, batch_size=64, seed=0, device="cpu",
                 f"BC {level} epoch {epoch + 1}/{epochs}",
             ):
                 prediction = model.policy.get_distribution(x[indices]).distribution.mean
-                loss = torch.nn.functional.mse_loss(prediction, y[indices])
+                if level == "low" and low_format is not None:
+                    target = y[indices]
+                    weight = torch.ones_like(target)
+                    weight[:, 3] = torch.where(target[:, 3] > 0,
+                                               torch.full_like(target[:, 3], gripper_open_weight),
+                                               torch.ones_like(target[:, 3]))
+                    loss = (weight * (prediction - target) ** 2).mean()
+                else:
+                    loss = torch.nn.functional.mse_loss(prediction, y[indices])
                 optimizer.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.policy.parameters(), 1.0)
                 optimizer.step()
             score, metrics = _validate(model, vx_np, vy_np, level,
-                                       (lower, upper) if level == "low" else None)
+                                       (lower, upper) if level == "low" else None,
+                                       low_format if level == "low" else None,
+                                       gripper_open_weight)
             history.append({"epoch": epoch + 1, **metrics})
             if score < best:
                 best = score
@@ -369,16 +437,42 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--position_margin_m", type=float, default=0.05)
+    parser.add_argument("--drop_idle_mm", type=float, default=None,
+                        help="Drop holds moving less than this per step [mm] (with --drop_idle_seconds)")
+    parser.add_argument("--drop_idle_seconds", type=float, default=2.0,
+                        help="Minimum hold length to drop [s]")
+    parser.add_argument("--lookahead_steps", type=int, default=30,
+                        help="lookahead_clothframe_v1: target = command this many steps ahead (30 = 0.25 s)")
+    parser.add_argument("--low_format", choices=["delta_clothframe_v1", "lookahead_clothframe_v1"], default=None,
+                        help="Low-level variant: cloth-frame features and per-step position change")
+    parser.add_argument("--gripper_open_weight", type=float, default=1.0,
+                        help="Loss weight on the gripper error of samples whose label is 'open'")
     parser.add_argument(
         "--resume", action="store_true",
         help="Resume BC from the last completed epoch"
     )
     args = parser.parse_args()
+    if args.drop_idle_mm is not None:
+        import scripts.learning.demonstration_dataset as dataset_module
+        dataset_module.IDLE_FILTER = (args.drop_idle_mm / 1000.0, args.drop_idle_seconds)
+        print(f"[BC] drop idle holds: < {args.drop_idle_mm} mm/step for >= {args.drop_idle_seconds} s", flush=True)
     episodes, rejected = load_episodes(args.data)
     args.output.mkdir(parents=True, exist_ok=True)
+    (args.output / "preprocessing.json").write_text(json.dumps({
+        "drop_idle_mm": args.drop_idle_mm,
+        "drop_idle_seconds": args.drop_idle_seconds if args.drop_idle_mm is not None else None,
+        "low_format": args.low_format,
+        "gripper_open_weight": args.gripper_open_weight,
+        "lookahead_steps": args.lookahead_steps if args.low_format == "lookahead_clothframe_v1" else None,
+    }, indent=2), encoding="utf-8")
     (args.output / "rejected_episodes.json").write_text(
         json.dumps(rejected, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"accepted={len(episodes)} rejected={len(rejected)}", flush=True)
+    if args.low_format is not None:
+        for e in episodes:
+            ctx = json.loads((Path(e.path) / "context.json").read_text(encoding="utf-8"))
+            if [tuple(p) for p in ctx["pairs"]] != list(PAIRS):
+                parser.error(f"{e.path}: goal pairs {ctx['pairs']} differ from {PAIRS}")
     if not episodes:
         parser.error("No compatible successful demonstrations found. Check rejected_episodes.json")
     try:
@@ -386,7 +480,9 @@ def main():
                        batch_size=args.batch_size, validation_fraction=args.validation_fraction,
                        seed=args.seed, device=args.device,
                        position_margin_m=args.position_margin_m,
-                       resume=args.resume)
+                       resume=args.resume, low_format=args.low_format,
+                       gripper_open_weight=args.gripper_open_weight,
+                       lookahead_steps=args.lookahead_steps)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps({"high_checkpoint": result["high"]["checkpoint"],

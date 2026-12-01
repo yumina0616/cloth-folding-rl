@@ -62,6 +62,10 @@ def _as_numpy(tensor):
     return np.asarray(tensor)
 
 
+LOW_VARIANT = {"format": None, "pairs": None, "workspace": None, "lookahead": None}
+TRAJECTORY = []  # per policy step: raw 29-D observation and the 8-D command sent (filled when --trajectory is set)
+
+
 def load_bc_models(bc_dir, grasp_mode, device="cpu"):
     """Load two independently pretrained PPO actors and their low-action bounds."""
     from stable_baselines3 import PPO
@@ -76,9 +80,24 @@ def load_bc_models(bc_dir, grasp_mode, device="cpu"):
     if low.shape not in ((4,), (8,)) or high.shape != low.shape or not np.isfinite(low).all() or not np.isfinite(high).all() or np.any(high <= low):
         raise ValueError("Invalid saved low-level action bounds")
 
+    LOW_VARIANT["format"] = data.get("low_policy_format")
+    LOW_VARIANT["pairs"] = [tuple(p) for p in data["pairs"]] if "pairs" in data else None
+    LOW_VARIANT["workspace"] = ((np.asarray(data["workspace_low"], np.float32), np.asarray(data["workspace_high"], np.float32))
+                                if "workspace_low" in data else None)
+    if LOW_VARIANT["format"] is not None:
+        print(f"[BC] command workspace clamp: {data.get('workspace_low')} .. {data.get('workspace_high')}", flush=True)
+    low_obs_size = LOW_OBS_SIZE
+    if LOW_VARIANT["format"] is not None:
+        from scripts.learning import low_features as lf
+        LOW_VARIANT["lookahead"] = data.get("lookahead_steps")
+        if LOW_VARIANT["format"] not in (lf.FORMAT, lf.LOOKAHEAD_FORMAT):
+            raise ValueError(f"Unknown low_policy_format {LOW_VARIANT['format']}")
+        low_obs_size = lf.FEATURE_SIZE
+        print(f"[BC] low-level variant {LOW_VARIANT['format']} (lookahead {LOW_VARIANT['lookahead']}), pairs {LOW_VARIANT['pairs']}", flush=True)
+
     models = {}
     for level, expected_obs, expected_act in (
-        ("high", HIGH_OBS_SIZE, 2), ("low", LOW_OBS_SIZE, len(low))
+        ("high", HIGH_OBS_SIZE, 2), ("low", low_obs_size, len(low))
     ):
         path = bc_dir / (level + "_bc_ppo.zip")
         model = PPO.load(path, device=device)
@@ -164,16 +183,38 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
                 root_action = bridge.ex.action.detach().clone()
             else:
                 obs = policy_observation(bridge, grasp_mode, "low")
-                output, _ = low_model.predict(obs, deterministic=True)
-                if len(lower) == 4:
+                if LOW_VARIANT["format"] is not None:
+                    from scripts.learning import low_features as lf
+                    if fixed_quat is None:
+                        fixed_quat = obs[18:22].copy()
+                        if [tuple(p) for p in bridge.pairs] != LOW_VARIANT["pairs"]:
+                            raise ValueError("Bridge goal pairs differ from the trained low-level policy")
+                    features = lf.encode_features(obs, LOW_VARIANT["pairs"])[0]
+                    output, _ = low_model.predict(features, deterministic=True)
+                    if LOW_VARIANT["format"] == lf.LOOKAHEAD_FORMAT:
+                        raw = lower + 0.5 * (np.clip(output, -1, 1) + 1) * (upper - lower)
+                        xyz, gripper = lf.decode_lookahead(obs, raw, LOW_VARIANT["pairs"], LOW_VARIANT["lookahead"])
+                    else:
+                        raw = np.clip(output, -1, 1) * upper
+                        xyz, gripper = lf.decode_action(obs, raw, LOW_VARIANT["pairs"])
+                    if LOW_VARIANT["workspace"] is not None:
+                        # Same protection the absolute format had through its action bounds:
+                        # keep the command inside the training workspace (+ margin).
+                        xyz = np.clip(xyz, *LOW_VARIANT["workspace"])
+                    quat = fixed_quat / np.linalg.norm(fixed_quat)
+                    command = np.concatenate([xyz, quat, [gripper]]).astype(np.float32)
+                elif len(lower) == 4:
+                    output, _ = low_model.predict(obs, deterministic=True)
                     if fixed_quat is None:
                         fixed_quat = obs[18:22].copy()
                     command = decode_low_policy_action(
                         output, lower, upper, fixed_quat
                     )
                 else:
+                    output, _ = low_model.predict(obs, deterministic=True)
                     command = decode_low_action(output, lower, upper)
                 root_action = torch.as_tensor(command[None, :], device=bridge.device)
+                TRAJECTORY.append(np.concatenate([obs, command]).astype(np.float32))
             _, reward, _, info = bridge.step_low_level(root_action)
 
             if "slip_event" in info and bool(info["slip_event"][0]):
@@ -281,6 +322,8 @@ def collect_ppo_episode(bridge, high_model, low_model,
             continue
 
         if phase == bridge.CARRY:
+            if LOW_VARIANT["format"] is not None:
+                raise NotImplementedError("PPO collection does not support the delta_clothframe_v1 low-level variant yet")
             obs = policy_observation(bridge, grasp_mode, "low")
             raw, value, log_prob = sample_action(low_model, obs)
             if len(lower) == 4:
@@ -449,6 +492,10 @@ def build_parser():
     parser.add_argument("--gripper_effort", type=float, default=70.)
     parser.add_argument("--retries", type=int, default=1)
     parser.add_argument("--oracle_pick", action="store_true")
+    parser.add_argument("--trajectory", type=Path, default=None,
+                        help="Save per-step low-level observations (29) and commands (8) of the evaluation episode (.npy)")
+    parser.add_argument("--final_view", type=Path, default=None,
+                        help="Save a GUI viewport capture (PNG) when the evaluation episode ends (needs --viz kit)")
     parser.add_argument("--shape_iou_threshold", type=float, default=0.75)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     return parser
@@ -516,6 +563,12 @@ def main():
                        finger_friction=args.finger_friction, finger_static_friction=args.finger_static_friction,
                        gripper_effort=args.gripper_effort)
     table_top = float(cfg.scene.table.init_state.pos[2]) + 1.05 / 2
+    # Fixed GUI camera (same view as scripts/grasp/grasp_cloth_corner.py) so every run's
+    # final view capture looks at the cloth instead of the default empty view.
+    from isaaclab.visualizers import VisualizerCfg
+    cfg.viewer.eye = (1.05, 0.55, 0.55)
+    cfg.viewer.lookat = (0.45, -0.05, 0.03)
+    cfg.sim.default_visualizer_cfg = VisualizerCfg(eye=cfg.viewer.eye, lookat=cfg.viewer.lookat)
 
     with launch_simulation(cfg, args):
         env = gym.make("Isaac-Lift-Cloth-Franka", cfg=cfg)
@@ -702,6 +755,23 @@ def main():
                     result["shape_metrics"] = shape_metrics
                     result["success"] = bool(result["success"] and shape_ok)
                     print("BC_EVAL " + json.dumps(result, ensure_ascii=False), flush=True)
+                    if args.trajectory is not None and TRAJECTORY:
+                        args.trajectory.parent.mkdir(parents=True, exist_ok=True)
+                        np.save(args.trajectory, np.stack(TRAJECTORY))
+                        print(f"[BC] trajectory: {args.trajectory} ({len(TRAJECTORY)} steps)", flush=True)
+                    if args.final_view is not None:
+                        try:
+                            from omni.kit.viewport.utility import capture_viewport_to_file, get_active_viewport
+                            viewport = get_active_viewport()
+                            if viewport is None:
+                                print("[BC] final view not saved: no active viewport (headless?)", flush=True)
+                            else:
+                                args.final_view.parent.mkdir(parents=True, exist_ok=True)
+                                capture_viewport_to_file(viewport, str(args.final_view))
+                                executor.hold(30)  # the capture is written by the renderer over the next frames
+                                print(f"[BC] final view: {args.final_view}", flush=True)
+                        except Exception as exc:
+                            print(f"[BC] final view not saved: {type(exc).__name__}: {exc}", flush=True)
                 executor.release_all()
         finally:
             env.close()
