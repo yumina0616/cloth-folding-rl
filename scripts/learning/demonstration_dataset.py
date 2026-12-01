@@ -98,7 +98,40 @@ def load_phase_details(folder, n, mode, context):
     if details.shape != (n,):
         raise ValueError("Detailed phase count does not match low-level log")
 
+    if IDLE_FILTER is not None:
+        details = _mark_idle_holds(folder, details)
     return details
+
+
+# Optional preprocessing (off by default): drop long holds where the scripted demo keeps the
+# same command with the gripper closed (e.g. ~3 s before release). Set by the trainer, e.g.
+# IDLE_FILTER = (0.0001, 2.0): steps moving < 0.1 mm with an unchanged gripper command,
+# in runs of >= 2 s inside the learned carry/release transitions, are excluded.
+IDLE_FILTER = None
+IDLE_SUFFIX = "_idle_hold"
+
+
+def _mark_idle_holds(folder, details):
+    threshold_m, min_seconds = IDLE_FILTER
+    with np.load(Path(folder) / "low_level.npz", allow_pickle=False) as log:
+        phases, commands, time_s = log["phase"], log["action"], log["time_s"]
+    n = len(commands)
+    learned = np.array([t > 0 and is_low_transition(phases, details, t) for t in range(n)])
+    step = np.r_[np.inf, np.linalg.norm(np.diff(commands[:, :3], axis=0), axis=1)]
+    same_gripper = np.r_[False, commands[1:, 7] == commands[:-1, 7]]
+    still = learned & (step < threshold_m) & same_gripper
+    marked = details.astype(object).copy()
+    t = 0
+    while t < n:
+        if not still[t]:
+            t += 1
+            continue
+        start = t
+        while t < n and still[t]:
+            t += 1
+        if time_s[t - 1] - time_s[start] + (time_s[1] - time_s[0] if n > 1 else 0) >= min_seconds:
+            marked[start:t] = [str(d) + IDLE_SUFFIX for d in details[start:t]]
+    return marked.astype(str)
 
 
 def is_low_transition(phases, details, t):
@@ -114,7 +147,7 @@ def is_low_transition(phases, details, t):
         return False
 
     if details is not None:
-        if str(details[t]).strip().endswith("_grasp_check"):
+        if str(details[t]).strip().endswith(("_grasp_check", IDLE_SUFFIX)):
             return False
 
     return True
