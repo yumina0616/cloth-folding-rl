@@ -204,3 +204,17 @@ def test_inactive_correction_cannot_be_cancelled():
 
     assert streak.item() == 0
     assert not cancelled.item()
+
+
+def test_reward_terms_sum_to_fold_reward():
+    from scripts.rl.fold_mdp import fold_reward_terms
+
+    previous = torch.rand(6, 4, 3)
+    current = torch.rand(6, 4, 3)
+    success = torch.tensor([True, False, False, True, False, False])
+    dropped = torch.tensor([False, True, False, False, True, False])
+    slipped = torch.tensor([False, False, True, False, True, True])
+    total = fold_reward(previous, current, PAIRS, success, dropped | slipped)
+    # The bridge logs slips only when the same step is not already a drop.
+    terms = fold_reward_terms(previous, current, PAIRS, success, dropped, slipped & ~dropped)
+    assert torch.allclose(sum(terms.values()), total, atol=TOL)

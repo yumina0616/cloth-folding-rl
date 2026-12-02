@@ -78,23 +78,38 @@ def update_lift_reference(
     return lift_verified | newly_verified, hand_ref_z
 
 
-def fold_reward(previous_corners, current_corners, pairs, success, dropped):
-    """Reward per environment -> (N,). success, dropped: (N,) bool."""
+REWARD_TERMS = ("dist", "success", "drop", "slip", "step")
+
+
+def fold_reward_terms(previous_corners, current_corners, pairs, success, dropped, slipped=None):
+    """Each reward term separately -> dict of (N,) tensors, keys REWARD_TERMS.
+
+    fold_reward() is the sum of these terms. `dropped` and `slipped` use the
+    same penalty; pass slipped only for steps that are NOT already dropped so
+    the sum matches fold_reward(..., dropped | slipped).
+    """
     # 1. 이전 평균 거리와 현재 평균 거리 계산
     prev_dist = keypoint_distance(previous_corners, pairs)
     curr_dist = keypoint_distance(current_corners, pairs)
+    if slipped is None:
+        slipped = torch.zeros_like(dropped)
+    return {
+        # 2. 거리 변화량에 따른 보상 -> (N, )
+        "dist": DISTANCE_WEIGHT * (prev_dist - curr_dist),
+        # 3. 성공 보너스 및 떨어짐·미끄러짐 패널티 -> (N,)
+        "success": SUCCESS_BONUS * success.float(),
+        "drop": DROP_PENALTY * dropped.float(),
+        "slip": DROP_PENALTY * slipped.float(),
+        # 4. 스텝 페널티 -> (N,)
+        "step": torch.full_like(prev_dist, STEP_PENALTY),
+    }
 
-    # 2. 거리 변화량에 따른 보상 -> (N, )
-    dist_reward = DISTANCE_WEIGHT * (prev_dist - curr_dist)
 
-    # 3. 성공 보너스 및 떨어짐 패널티 -> (N,)
-    success_bonus = SUCCESS_BONUS * success.float()
-    drop_penalty = DROP_PENALTY * dropped.float()
-
-    # 4. 모든 항 합치고 스텝 페널티 추가 -> (N,)
-    total_reward = dist_reward + success_bonus + drop_penalty + STEP_PENALTY
-
-    return total_reward
+def fold_reward(previous_corners, current_corners, pairs, success, dropped):
+    """Reward per environment -> (N,). success, dropped: (N,) bool."""
+    terms = fold_reward_terms(previous_corners, current_corners, pairs, success, dropped)
+    # 모든 항 합치기 (기존과 같은 순서) -> (N,)
+    return terms["dist"] + terms["success"] + terms["drop"] + STEP_PENALTY
 
 
 def update_correction_streak(

@@ -14,7 +14,9 @@ from __future__ import annotations
 import math
 import torch
 
-from scripts.rl.fold_mdp import fold_reward, fold_success, pair_distances
+from scripts.rl.fold_mdp import (
+    REWARD_TERMS, fold_reward, fold_reward_terms, fold_success, pair_distances,
+)
 
 
 class HybridPPOBridge:
@@ -79,7 +81,21 @@ class HybridPPOBridge:
         self.total_grasp_retries = torch.zeros_like(self.low_steps)
         self.slip_penalized = torch.zeros_like(self.invalid)
 
+        # Per-episode sums of each reward term (step-0 reward log). Logging only:
+        # the reward returned by step_low_level() is unchanged.
+        self.reward_terms = {name: torch.zeros(self.n, device=self.device)
+                             for name in REWARD_TERMS}
+        self.policy_steps = torch.zeros_like(self.low_steps)   # steps with a low-level action
+        self.settle_steps = torch.zeros_like(self.low_steps)   # rewarded steps without an action
+
         self.prev_corners = self.ex.corners().clone()
+
+    def reward_log(self, env=0):
+        """Episode sums of each reward term for one environment (plain floats)."""
+        terms = {name: float(value[env]) for name, value in self.reward_terms.items()}
+        return {"reward_terms": terms, "reward_total": sum(terms.values()),
+                "low_policy_steps": int(self.policy_steps[env]),
+                "settle_reward_steps": int(self.settle_steps[env])}
 
     def observation(self):
         """Tensor observations for both policies; all coordinates are WORLD except ik_action.
@@ -344,11 +360,20 @@ class HybridPPOBridge:
             before, after, self.pairs, success,
             failure | slip_event,
         )
+        rewarded = active | completed | terminal_completed
         reward = torch.where(
-            active | completed | terminal_completed,
+            rewarded,
             reward,
             torch.zeros_like(reward),
         )
+        terms = fold_reward_terms(
+            before, after, self.pairs, success,
+            failure, slip_event & ~failure,
+        )
+        for name, value in terms.items():
+            self.reward_terms[name] += torch.where(rewarded, value, torch.zeros_like(value))
+        self.policy_steps += active.long()
+        self.settle_steps += (rewarded & ~active).long()
         done = self.phase == self.DONE
         self.prev_corners = self.ex.corners().clone()
         return self.observation(), reward, done, {

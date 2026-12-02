@@ -324,6 +324,8 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
                         and int(bridge.initial_pairs_completed[0]) == 2
                         and int(bridge.phase[0]) == bridge.DONE),
         "transitions": log,
+        # Episode sums of each reward term (same reward as PPO collection).
+        **(bridge.reward_log() if hasattr(bridge, "reward_log") else {}),
     }
 
 
@@ -805,6 +807,10 @@ def main():
                         "success": bool(corner_ok and shape_ok),
                         "pair_distances_m": _as_numpy(distances).tolist(),
                         "shape_metrics": shape_metrics,
+                        **bridge.reward_log(),
+                        # collect_ppo_episode adds -1 to the high-level option per failed pick
+                        "pick_fail_penalty": float(-sum(
+                            e["event"] == "pick" and not e["initialized"] for e in events)),
                     }
 
                     data = {
