@@ -11,7 +11,14 @@ import torch
 DISTANCE_WEIGHT = 10.0
 SUCCESS_BONUS = 10.0
 DROP_PENALTY = -5.0
-STEP_PENALTY = -0.01
+# -0.01 made a successful fold (~1700 low steps -> -17) score below a failed
+# first pick (-1), so PPO could learn to fail early. With -0.002 a success is
+# about +9 and still positive with two corrections (~5000 steps).
+STEP_PENALTY = -0.002
+# Added to the high-level option when the scripted pick fails (no low-level
+# action follows). Same size as a drop, so quitting by a bad pick never beats
+# continuing the fold.
+PICK_FAIL_PENALTY = -5.0
 
 
 def pair_distances(corners, pairs):

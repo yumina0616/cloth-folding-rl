@@ -5,7 +5,7 @@ Reads the results.json written by scripts/learning/evaluate_bc_runs.py (run_poli
 policy deterministically through the same HybridPPOBridge reward as PPO collection.
 
 pick_fail is not part of the bridge reward: collect_ppo_episode gives the high-level
-option -1 per failed pick, so it is added here from the pick events for the same total.
+option PICK_FAIL_PENALTY per failed pick, so it is added here from the pick events for the same total.
 
 Usage (repository root, any Python 3):
     python scripts/rl/reward_breakdown.py runs/learning/reward_log_bc_v5/results.json
@@ -17,6 +17,8 @@ import json
 import statistics
 from pathlib import Path
 
+# Same value as scripts/rl/fold_mdp.PICK_FAIL_PENALTY (not imported: this script needs no torch)
+PICK_FAIL_PENALTY = -5.0
 TERMS = ("dist", "success", "drop", "slip", "step", "pick_fail")
 
 
@@ -27,8 +29,8 @@ def episode_row(result):
             "reward-log version of run_policy.py / hybrid_ppo_bridge.py")
     events = result.get("transitions", [])
     row = {"seed": result.get("seed"), **result["reward_terms"]}
-    row["pick_fail"] = float(-sum(e.get("event") == "pick" and not e.get("initialized", True)
-                                      for e in events))
+    row["pick_fail"] = float(PICK_FAIL_PENALTY * sum(
+        e.get("event") == "pick" and not e.get("initialized", True) for e in events))
     row["total"] = sum(row[name] for name in TERMS)
     row["success_flag"] = bool(result.get("success"))
     row["iou"] = result.get("shape_metrics", {}).get("iou")

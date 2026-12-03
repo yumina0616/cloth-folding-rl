@@ -46,10 +46,37 @@ def main():
     parser.add_argument("--bc_dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=2)
-    parser.add_argument("--episodes_per_round", type=int, default=3)
+    # One environment per Isaac process: the batch for ONE update is the
+    # episodes collected sequentially with the same frozen policy.
+    parser.add_argument("--episodes_per_round", type=int, default=8)
     parser.add_argument("--start_seed", type=int, default=100)
-    parser.add_argument("--ppo_epochs", type=int, default=1)
+    parser.add_argument("--ppo_epochs", type=int, default=4)
     parser.add_argument("--minibatch_size", type=int, default=64)
+    parser.add_argument("--gamma_high", type=float, default=0.99,
+                        help="Discount per high-level option (2-6 per episode)")
+    parser.add_argument("--gamma_low", type=float, default=0.999,
+                        help="Discount per physics step (1/120 s, ~900 steps per carry)")
+    parser.add_argument("--gae_lambda", type=float, default=0.95)
+    parser.add_argument("--learning_rate", type=float, default=1e-4,
+                        help="Fine-tuning rate (BC checkpoints carry 3e-4)")
+    parser.add_argument("--target_kl", type=float, default=0.02,
+                        help="Stop the actor update early past 1.5x this KL")
+    # Low level: ~1000 steps per carry with reward only at the end. lambda 0.95
+    # lets the terminal signal reach only ~20 steps back, so the rest of the
+    # advantages were critic noise and the BC carry drifted into slips
+    # (ppo_bc_v5_run1: 0/8 from round 5). Low gets its own, gentler settings.
+    parser.add_argument("--gae_lambda_low", type=float, default=1.0,
+                        help="Low-level GAE lambda (1.0 = Monte Carlo return)")
+    parser.add_argument("--low_learning_rate", type=float, default=1e-5)
+    parser.add_argument("--low_target_kl", type=float, default=0.005)
+    parser.add_argument("--low_bc_kl_coef", type=float, default=1.0,
+                        help="Weight of KL(low policy || original BC low policy)")
+    parser.add_argument("--freeze_low_actor", action="store_true",
+                        help="Train only the low critic; PPO updates the high actor only")
+    parser.add_argument("--eval_every", type=int, default=0,
+                        help="Deterministic evaluation every N rounds (0 = off)")
+    parser.add_argument("--eval_episodes", type=int, default=5)
+    parser.add_argument("--eval_start_seed", type=int, default=1000)
     parser.add_argument("--max_low_steps", type=int, default=5000)
     parser.add_argument("--max_iterations", type=int, default=20000)
     parser.add_argument("--pos_jitter", type=float, default=0.03)
@@ -60,6 +87,17 @@ def main():
     parser.add_argument(
         "--isaaclab", type=Path,
         default=Path.home() / "IsaacLab/isaaclab.sh"
+    )
+
+    parser.add_argument(
+        "--corrections_as_first", action="store_true",
+        help="Clear the correction flag for the policies (match a BC "
+             "evaluation run with --corrections_as_first, e.g. BC v5)"
+    )
+    parser.add_argument(
+        "--critic_warmup_rounds", type=int, default=0,
+        help="First N rounds update only the value heads (BC does not "
+             "pretrain critics; actor stays at the BC weights meanwhile)"
     )
 
     parser.add_argument(
@@ -77,6 +115,19 @@ def main():
     if not 0 <= args.yaw_jitter < 45 or args.pos_jitter < 0:
         parser.error("Invalid initial pose jitter")
 
+    if args.critic_warmup_rounds < 0:
+        parser.error("--critic_warmup_rounds must be >= 0")
+    if not (0 < args.gamma_high <= 1 and 0 < args.gamma_low <= 1
+            and 0 <= args.gae_lambda <= 1 and 0 <= args.gae_lambda_low <= 1):
+        parser.error("gamma must be in (0, 1], gae_lambda in [0, 1]")
+    if min(args.learning_rate, args.target_kl,
+           args.low_learning_rate, args.low_target_kl) <= 0:
+        parser.error("learning rates and target KLs must be positive")
+    if args.low_bc_kl_coef < 0:
+        parser.error("--low_bc_kl_coef must be >= 0")
+    if args.eval_every < 0 or args.eval_episodes < 1:
+        parser.error("Invalid evaluation schedule")
+
     current = args.bc_dir.resolve()
     output = args.output.resolve()
 
@@ -86,6 +137,16 @@ def main():
         "start_seed": args.start_seed,
         "ppo_epochs": args.ppo_epochs,
         "minibatch_size": args.minibatch_size,
+        "gamma_high": args.gamma_high,
+        "gamma_low": args.gamma_low,
+        "gae_lambda": args.gae_lambda,
+        "learning_rate": args.learning_rate,
+        "target_kl": args.target_kl,
+        "gae_lambda_low": args.gae_lambda_low,
+        "low_learning_rate": args.low_learning_rate,
+        "low_target_kl": args.low_target_kl,
+        "low_bc_kl_coef": args.low_bc_kl_coef,
+        "freeze_low_actor": args.freeze_low_actor,
         "max_low_steps": args.max_low_steps,
         "max_iterations": args.max_iterations,
         "pos_jitter": args.pos_jitter,
@@ -97,6 +158,11 @@ def main():
         "table_static_friction": 0.85,
         "isaaclab": str(args.isaaclab.resolve()),
     }
+    # Only stored when used, so runs saved before these options still resume.
+    if args.corrections_as_first:
+        settings["corrections_as_first"] = True
+    if args.critic_warmup_rounds:
+        settings["critic_warmup_rounds"] = args.critic_warmup_rounds
 
     start_round = 0
     settings_path = output / "training_config.json"
@@ -202,6 +268,9 @@ def main():
         if not (current / name).is_file():
             raise FileNotFoundError(current / name)
 
+    # The original BC low policy: the KL anchor stays fixed across rounds.
+    low_anchor = PPO.load(args.bc_dir.resolve() / "low_bc_ppo.zip", device="cpu")
+
     for r in progress(
         range(start_round, args.rounds),
         args.rounds - start_round,
@@ -278,6 +347,8 @@ def main():
                 "--viz", "none",
                 "presets=isaacsim_physx",
             ]
+            if args.corrections_as_first:
+                cmd.insert(cmd.index("--viz"), "--corrections_as_first")
 
             print(
                 f"[COLLECT] round={r+1} "
@@ -336,17 +407,40 @@ def main():
         low_model = PPO.load(
             current / "low_bc_ppo.zip", device="cpu")
 
+        update_actor = r >= args.critic_warmup_rounds
         update_args = {
             "epochs": args.ppo_epochs,
             "minibatch_size": args.minibatch_size,
+            "update_actor": update_actor,
+            "gae_lambda": args.gae_lambda,
+            "learning_rate": args.learning_rate,
+            "target_kl": args.target_kl,
         }
+        if not update_actor:
+            print(
+                f"[CRITIC_WARMUP] round={r+1}: value heads only, "
+                "actors keep their weights",
+                flush=True
+            )
 
         high_stats = ppo_update(
-            high_model, high_episodes, **update_args)
+            high_model, high_episodes,
+            gamma=args.gamma_high, **update_args)
 
         if low_episodes:
+            low_args = dict(
+                update_args,
+                update_actor=update_actor and not args.freeze_low_actor,
+                gae_lambda=args.gae_lambda_low,
+                learning_rate=args.low_learning_rate,
+                target_kl=args.low_target_kl,
+            )
+            if low_args["update_actor"] and args.low_bc_kl_coef > 0:
+                low_args["anchor_model"] = low_anchor
+                low_args["anchor_coef"] = args.low_bc_kl_coef
             low_stats = ppo_update(
-                low_model, low_episodes, **update_args)
+                low_model, low_episodes,
+                gamma=args.gamma_low, **low_args)
         else:
             low_stats = {
                 "samples": 0,
@@ -368,10 +462,38 @@ def main():
         report = {
             "round": r + 1,
             "input_checkpoint": str(current),
+            "actor_updated": update_actor,
             "episodes": episode_reports,
             "high_update": high_stats,
             "low_update": low_stats,
+            "rollout_success_rate": float(np.mean(
+                [e["metrics"]["success"] for e in episode_reports])),
+            "rollout_mean_reward": float(np.mean(
+                [e["reward"] for e in episode_reports])),
         }
+
+        if args.eval_every and (r + 1) % args.eval_every == 0:
+            # Same deterministic evaluation as the BC baseline (fixed seeds),
+            # so rounds are comparable with the BC result.
+            eval_dir = round_dir / "eval"
+            eval_cmd = [
+                sys.executable, "scripts/learning/evaluate_bc_runs.py",
+                "--bc_dir", str(checkpoint),
+                "--output", str(eval_dir),
+                "--start_seed", str(args.eval_start_seed),
+                "--episodes", str(args.eval_episodes),
+                "--viz", "none",
+                "--isaaclab", str(args.isaaclab),
+            ]
+            if args.corrections_as_first:
+                eval_cmd.append("--corrections_as_first")
+            print(f"[EVAL] round={r+1} {args.eval_episodes} episodes", flush=True)
+            with (round_dir / "eval.log").open("w") as f:
+                subprocess.run(eval_cmd, cwd=ROOT, stdout=f,
+                               stderr=subprocess.STDOUT, check=True)
+            report["eval"] = json.loads(
+                (eval_dir / "summary.json").read_text())
+            print("[EVAL] " + json.dumps(report["eval"]), flush=True)
 
         report_path = round_dir / "report.json"
         tmp = report_path.with_suffix(".tmp")

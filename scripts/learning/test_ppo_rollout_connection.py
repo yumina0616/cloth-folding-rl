@@ -17,7 +17,7 @@ def load_collector():
     tree = ast.parse(source)
     func = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                 and node.name == 'collect_ppo_episode')
-    namespace = {'torch': torch, 'np': np}
+    namespace = {'torch': torch, 'np': np, 'PICK_FAIL_PENALTY': -5.0}
     exec(compile(ast.Module(body=[func], type_ignores=[]), '<collector>', 'exec'), namespace)
     return namespace['collect_ppo_episode']
 
@@ -452,3 +452,42 @@ def test_four_dimensional_rollout(monkeypatch):
             quaternions[i],
             atol=1e-6,
         )
+
+
+def test_shared_policy_inputs_are_stored(monkeypatch):
+    """BC v5 style: the models see encoded features, and PPO must store those."""
+    setup_modules(monkeypatch)
+    fn = load_collector()
+    seen = {"high": [], "low": []}
+
+    def sample(model, observation):
+        seen["high" if model.action_size == 2 else "low"].append(np.asarray(observation).shape)
+        return np.zeros(model.action_size, np.float32), 0.0, -0.5
+
+    sys.modules['scripts.rl.ppo_policy_update'].sample_action = sample
+
+    class PairsBridge(FakeBridge):
+        pairs = [(1, 0), (2, 3)]
+
+    fn.__globals__["policy_observation"] = (
+        lambda b, m, level: np.zeros(33 if level == "high" else 29, np.float32))
+    fn.__globals__["high_policy_input"] = (
+        lambda obs: (np.ones(15, np.float32), lambda raw: np.array([0.5, 0.1])))
+    fn.__globals__["low_policy_input"] = (
+        lambda obs, quat, lo, hi, pairs: (np.ones(25, np.float32), lambda raw: np.ones(8, np.float32),
+                                          obs[18:22].copy()))
+    high, low = fn(PairsBridge(), FakeModel(2), FakeModel(4), 'physical',
+                   (np.zeros(4), np.ones(4)), max_iterations=12)
+    assert seen == {"high": [(15,), (15,)], "low": [(25,), (25,)]}
+    assert all(t.observation.shape == (15,) for t in high[0])
+    assert all(t.observation.shape == (25,) for ep in low for t in ep)
+
+
+def test_failed_pick_uses_pick_fail_penalty(monkeypatch):
+    setup_modules(monkeypatch)
+    fn = load_collector()
+    fn.__globals__['policy_observation'] = lambda b, m, level: np.zeros(33)
+    fn.__globals__['decode_action'] = lambda raw: np.array([0.5, 0.1])
+    high, low = fn(FakeBridge(failed=True), FakeModel(2), FakeModel(8), 'physical',
+                   (np.zeros(8), np.ones(8)), max_iterations=12, allow_empty_low=True)
+    assert low == [] and high[0][-1].reward == -5.0 and high[0][-1].done

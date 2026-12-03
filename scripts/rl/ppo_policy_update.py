@@ -69,10 +69,35 @@ def advantages_from_complete_episodes(episodes, *, gamma=0.99, gae_lambda=0.95):
 @torch.enable_grad()
 def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
                gamma=0.99, gae_lambda=0.95, clip_range=0.2,
-               value_coef=0.5, entropy_coef=0.0, max_grad_norm=0.5):
-    """One clipped-PPO update on fresh complete episodes for one SB3 PPO model."""
+               value_coef=0.5, entropy_coef=0.0, max_grad_norm=0.5,
+               update_actor=True, learning_rate=None, target_kl=None,
+               anchor_model=None, anchor_coef=0.0):
+    """One clipped-PPO update on fresh complete episodes for one SB3 PPO model.
+
+    update_actor=False trains only the value head (critic warm-up): the loss
+    has no actor term, so actor weights and log_std get no gradient.
+    learning_rate overrides the optimizer rate saved with the model (BC used 3e-4).
+    target_kl stops the actor update before any minibatch step whose approximate
+    KL to the collecting policy passes 1.5 * target_kl (as in SB3), keeping
+    fine-tuning close to the BC policy.
+    anchor_model/anchor_coef add anchor_coef * KL(policy || anchor) per sample,
+    so the actor cannot drift far from the frozen BC policy across rounds
+    (target_kl only limits the step away from the previous round's policy).
+    """
     if epochs < 1 or minibatch_size < 1 or clip_range <= 0 or max_grad_norm <= 0:
         raise ValueError("Invalid PPO hyperparameters")
+    if learning_rate is not None:
+        if not learning_rate > 0:
+            raise ValueError("learning_rate must be positive")
+        for group in model.policy.optimizer.param_groups:
+            group["lr"] = float(learning_rate)
+    if target_kl is not None and not target_kl > 0:
+        raise ValueError("target_kl must be positive")
+    if anchor_coef < 0 or (anchor_coef > 0 and anchor_model is None):
+        raise ValueError("anchor_coef > 0 needs an anchor_model")
+    use_anchor = update_actor and anchor_coef > 0
+    if use_anchor:
+        anchor_model.policy.set_training_mode(False)
     flat, advantages, returns = advantages_from_complete_episodes(
         episodes, gamma=gamma, gae_lambda=gae_lambda)
     obs = np.stack([np.asarray(t.observation, dtype=np.float32) for t in flat])
@@ -91,6 +116,9 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
         advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
     model.policy.set_training_mode(True)
     losses = []
+    kls, clip_fractions, anchor_kls = [], [], []
+    stopped_early = False
+    epochs_done = 0
     for epoch in progress(
         range(epochs),
         epochs,
@@ -100,6 +128,7 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
             len(flat), device=device
         ).split(minibatch_size)
 
+        epoch_kls = []
         for indices in progress(
             batches,
             len(batches),
@@ -108,20 +137,49 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
             values, log_probs, entropy = model.policy.evaluate_actions(
                 observations[indices], actions[indices])
             values = values.flatten()
-            ratio = torch.exp(log_probs - old_log_probs[indices])
+            log_ratio = log_probs - old_log_probs[indices]
+            ratio = torch.exp(log_ratio)
+            with torch.no_grad():
+                approx_kl = float(((ratio - 1) - log_ratio).mean())
+                epoch_kls.append(approx_kl)
+                clip_fractions.append(float(((ratio - 1).abs() > clip_range).float().mean()))
+            if (update_actor and target_kl is not None
+                    and approx_kl > 1.5 * target_kl):
+                stopped_early = True
+                break
             surrogate = ratio * advantages[indices]
             clipped = torch.clamp(ratio, 1.0 - clip_range, 1.0 + clip_range) * advantages[indices]
             policy_loss = -torch.minimum(surrogate, clipped).mean()
             value_loss = torch.nn.functional.mse_loss(values, returns[indices])
             entropy_loss = (-entropy.mean() if entropy is not None else log_probs.mean())
-            loss = policy_loss + value_coef * value_loss + entropy_coef * entropy_loss
-            model.policy.optimizer.zero_grad()
+            if update_actor:
+                loss = policy_loss + value_coef * value_loss + entropy_coef * entropy_loss
+                if use_anchor:
+                    obs_batch = observations[indices]
+                    dist = model.policy.get_distribution(obs_batch).distribution
+                    with torch.no_grad():
+                        ref = anchor_model.policy.get_distribution(obs_batch).distribution
+                    anchor_kl = torch.distributions.kl_divergence(dist, ref).sum(-1).mean()
+                    anchor_kls.append(float(anchor_kl.detach()))
+                    loss = loss + anchor_coef * anchor_kl
+            else:
+                loss = value_coef * value_loss
+            model.policy.optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.policy.parameters(), max_grad_norm)
             model.policy.optimizer.step()
             losses.append(float(loss.detach().cpu()))
+        kls.extend(epoch_kls)
+        epochs_done = epoch + 1
+        if stopped_early:
+            break
     model.policy.set_training_mode(False)
-    return {"samples": len(flat), "updates": len(losses), "mean_loss": float(np.mean(losses))}
+    return {"samples": len(flat), "updates": len(losses),
+            "mean_loss": float(np.mean(losses)) if losses else 0.0,
+            "actor_updated": bool(update_actor), "epochs_done": epochs_done,
+            "approx_kl": float(np.mean(kls)), "clip_fraction": float(np.mean(clip_fractions)),
+            "stopped_early": stopped_early,
+            "anchor_kl": float(np.mean(anchor_kls)) if anchor_kls else None}
 
 
 def update_two_policies(high_model, low_model, high_episodes, low_episodes, **kwargs):

@@ -50,7 +50,7 @@ from scripts.learning.policy_contract import (
 )
 from scripts.rl.fold_executor import BatchedFoldExecutor, configure_fold_cfg
 from scripts.rl.hybrid_ppo_bridge import HybridPPOBridge
-from scripts.rl.fold_mdp import pair_distances
+from scripts.rl.fold_mdp import PICK_FAIL_PENALTY, pair_distances
 from scripts.metrics.fold_shape_metric import fold_shape_success
 
 
@@ -189,6 +189,66 @@ def policy_observation(bridge, grasp_mode, level):
     )
 
 
+def high_policy_input(obs):
+    """Raw 33-D high observation -> (model input, decode(model output) -> world pick XY).
+
+    Shared by evaluation and PPO collection so both feed the policy exactly
+    what it was trained on (clothframe_high_v1 features, correction flag).
+    """
+    if CORRECTIONS_AS_FIRST["on"]:
+        obs = obs.copy(); obs[-1] = 0.0  # last high-level entry = correction flag
+    if HIGH_VARIANT["format"] is None:
+        return obs, decode_action
+    from scripts.learning import low_features as lf
+    features = lf.encode_high_features(obs, HIGH_VARIANT["pairs"])[0]
+
+    def decode(output):
+        raw = HIGH_VARIANT["low"] + 0.5 * (np.clip(output, -1, 1) + 1) * (HIGH_VARIANT["high"] - HIGH_VARIANT["low"])
+        return lf.decode_high_action(obs, raw, HIGH_VARIANT["pairs"])
+
+    return features, decode
+
+
+def low_policy_input(obs, fixed_quat, lower, upper, pairs):
+    """Raw 29-D low observation -> (model input, decode(model output) -> 8-D command, fixed_quat).
+
+    Shared by evaluation and PPO collection (lookahead/delta clothframe
+    formats, absolute 4-D and 8-D formats).
+    """
+    if LOW_VARIANT["format"] is not None:
+        from scripts.learning import low_features as lf
+        if fixed_quat is None:
+            fixed_quat = obs[18:22].copy()
+            if [tuple(p) for p in pairs] != LOW_VARIANT["pairs"]:
+                raise ValueError("Bridge goal pairs differ from the trained low-level policy")
+        policy_obs = obs
+        if CORRECTIONS_AS_FIRST["on"]:
+            policy_obs = obs.copy(); policy_obs[28] = 0.0  # low-level correction flag
+        features = lf.encode_features(policy_obs, LOW_VARIANT["pairs"])[0]
+        quat = fixed_quat / np.linalg.norm(fixed_quat)
+
+        def decode(output):
+            if LOW_VARIANT["format"] == lf.LOOKAHEAD_FORMAT:
+                raw = lower + 0.5 * (np.clip(output, -1, 1) + 1) * (upper - lower)
+                xyz, gripper = lf.decode_lookahead(obs, raw, LOW_VARIANT["pairs"], LOW_VARIANT["lookahead"])
+            else:
+                raw = np.clip(output, -1, 1) * upper
+                xyz, gripper = lf.decode_action(obs, raw, LOW_VARIANT["pairs"])
+            if LOW_VARIANT["workspace"] is not None:
+                # Same protection the absolute format had through its action bounds:
+                # keep the command inside the training workspace (+ margin).
+                xyz = np.clip(xyz, *LOW_VARIANT["workspace"])
+            return np.concatenate([xyz, quat, [gripper]]).astype(np.float32)
+
+        return features, decode, fixed_quat
+    if len(lower) == 4:
+        if fixed_quat is None:
+            fixed_quat = obs[18:22].copy()
+        quat = fixed_quat
+        return obs, (lambda output: decode_low_policy_action(output, lower, upper, quat)), fixed_quat
+    return obs, (lambda output: decode_low_action(output, lower, upper)), fixed_quat
+
+
 def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_iterations, oracle_pick=False):
     """Run one episode using frozen BC policies; no PPO gradient updates."""
     lower, upper = low_bounds
@@ -210,16 +270,9 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
                 PRE_CORRECTION_VIEW["done"] = True
             fixed_quat = None
             obs = policy_observation(bridge, grasp_mode, "high")
-            if CORRECTIONS_AS_FIRST["on"]:
-                obs = obs.copy(); obs[-1] = 0.0  # last high-level entry = correction flag
-            if HIGH_VARIANT["format"] is not None:
-                from scripts.learning import low_features as lf
-                output, _ = high_model.predict(lf.encode_high_features(obs, HIGH_VARIANT["pairs"])[0], deterministic=True)
-                raw = HIGH_VARIANT["low"] + 0.5 * (np.clip(output, -1, 1) + 1) * (HIGH_VARIANT["high"] - HIGH_VARIANT["low"])
-                pick_xy = lf.decode_high_action(obs, raw, HIGH_VARIANT["pairs"])
-            else:
-                output, _ = high_model.predict(obs, deterministic=True)
-                pick_xy = decode_action(output)
+            policy_obs, decode_pick = high_policy_input(obs)
+            output, _ = high_model.predict(policy_obs, deterministic=True)
+            pick_xy = decode_pick(output)
             source = bridge.pairs[int(bridge.pair_index[0])][0]
             source_tensor = torch.tensor([source], device=bridge.device)
             reference_xy = _as_numpy(bridge.ex.grasp_target(source_tensor))[0, :2]
@@ -252,39 +305,10 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
                 root_action = bridge.ex.action.detach().clone()
             else:
                 obs = policy_observation(bridge, grasp_mode, "low")
-                if LOW_VARIANT["format"] is not None:
-                    from scripts.learning import low_features as lf
-                    if fixed_quat is None:
-                        fixed_quat = obs[18:22].copy()
-                        if [tuple(p) for p in bridge.pairs] != LOW_VARIANT["pairs"]:
-                            raise ValueError("Bridge goal pairs differ from the trained low-level policy")
-                    policy_obs = obs
-                    if CORRECTIONS_AS_FIRST["on"]:
-                        policy_obs = obs.copy(); policy_obs[28] = 0.0  # low-level correction flag
-                    features = lf.encode_features(policy_obs, LOW_VARIANT["pairs"])[0]
-                    output, _ = low_model.predict(features, deterministic=True)
-                    if LOW_VARIANT["format"] == lf.LOOKAHEAD_FORMAT:
-                        raw = lower + 0.5 * (np.clip(output, -1, 1) + 1) * (upper - lower)
-                        xyz, gripper = lf.decode_lookahead(obs, raw, LOW_VARIANT["pairs"], LOW_VARIANT["lookahead"])
-                    else:
-                        raw = np.clip(output, -1, 1) * upper
-                        xyz, gripper = lf.decode_action(obs, raw, LOW_VARIANT["pairs"])
-                    if LOW_VARIANT["workspace"] is not None:
-                        # Same protection the absolute format had through its action bounds:
-                        # keep the command inside the training workspace (+ margin).
-                        xyz = np.clip(xyz, *LOW_VARIANT["workspace"])
-                    quat = fixed_quat / np.linalg.norm(fixed_quat)
-                    command = np.concatenate([xyz, quat, [gripper]]).astype(np.float32)
-                elif len(lower) == 4:
-                    output, _ = low_model.predict(obs, deterministic=True)
-                    if fixed_quat is None:
-                        fixed_quat = obs[18:22].copy()
-                    command = decode_low_policy_action(
-                        output, lower, upper, fixed_quat
-                    )
-                else:
-                    output, _ = low_model.predict(obs, deterministic=True)
-                    command = decode_low_action(output, lower, upper)
+                policy_obs, decode_command, fixed_quat = low_policy_input(
+                    obs, fixed_quat, lower, upper, bridge.pairs)
+                output, _ = low_model.predict(policy_obs, deterministic=True)
+                command = decode_command(output)
                 root_action = torch.as_tensor(command[None, :], device=bridge.device)
                 TRAJECTORY.append(np.concatenate([obs, command]).astype(np.float32))
                 log_gripper(bridge.ex.robot)
@@ -359,10 +383,15 @@ def collect_ppo_episode(bridge, high_model, low_model,
             if pending_high is not None or current_low:
                 raise RuntimeError("Previous option has not finished")
             obs = policy_observation(bridge, grasp_mode, "high")
-            raw, value, log_prob = sample_action(high_model, obs)
-            pick_xy = decode_action(raw)
+            # Same model input/decoding as evaluation (tests load this function alone).
+            high_input = globals().get("high_policy_input")
+            policy_obs, decode_pick = (high_input(obs) if high_input is not None
+                                       else (obs, decode_action))
+            raw, value, log_prob = sample_action(high_model, policy_obs)
+            pick_xy = decode_pick(raw)
             _, info = bridge.begin_pick(torch.as_tensor(pick_xy[None, :], device=bridge.device))
-            pending_high = PPOTransition(obs, raw, log_prob, value, 0.0, False)
+            # Store what the policy actually saw, so the PPO update matches it.
+            pending_high = PPOTransition(policy_obs, raw, log_prob, value, 0.0, False)
             skipped = ("correction_skipped" in info and bool(info["correction_skipped"][0]))
 
             events.append({
@@ -389,7 +418,7 @@ def collect_ppo_episode(bridge, high_model, low_model,
 
             if not bool(info["pick_initialized"][0]):
                 # Failed scripted pick: no low-level action exists for this option.
-                pending_high.reward -= 1.0
+                pending_high.reward += PICK_FAIL_PENALTY
                 pending_high.done = True
                 high_transitions.append(pending_high)
                 pending_high = None
@@ -397,22 +426,28 @@ def collect_ppo_episode(bridge, high_model, low_model,
             continue
 
         if phase == bridge.CARRY:
-            if globals().get("LOW_VARIANT", {}).get("format") is not None:  # tests load this function alone
-                raise NotImplementedError("PPO collection does not support the delta_clothframe_v1 low-level variant yet")
             obs = policy_observation(bridge, grasp_mode, "low")
-            raw, value, log_prob = sample_action(low_model, obs)
-            if len(lower) == 4:
-                if fixed_quat is None:
-                    fixed_quat = obs[18:22].copy()
-                command = decode_low_policy_action(
-                    raw, lower, upper, fixed_quat
-                )
+            low_input = globals().get("low_policy_input")  # tests load this function alone
+            if low_input is not None:
+                policy_obs, decode_command, fixed_quat = low_input(
+                    obs, fixed_quat, lower, upper, bridge.pairs)
+                raw, value, log_prob = sample_action(low_model, policy_obs)
+                command = decode_command(raw)
             else:
-                command = decode_low_action(raw, lower, upper)
+                policy_obs = obs
+                raw, value, log_prob = sample_action(low_model, obs)
+                if len(lower) == 4:
+                    if fixed_quat is None:
+                        fixed_quat = obs[18:22].copy()
+                    command = decode_low_policy_action(
+                        raw, lower, upper, fixed_quat
+                    )
+                else:
+                    command = decode_low_action(raw, lower, upper)
             root_action = torch.as_tensor(command[None, :], device=bridge.device)
             _, rewards, _, info = bridge.step_low_level(root_action)
             reward = float(rewards[0].item())
-            current_low.append(PPOTransition(obs, raw, log_prob, value, reward, False))
+            current_low.append(PPOTransition(policy_obs, raw, log_prob, value, reward, False))
         elif phase == bridge.SETTLE:
             # No new policy action: give delayed settling reward to the most
             # recent real action (and to its high-level pick option).
@@ -747,6 +782,10 @@ def main():
                                          retreat_after_release=True,
                                          max_low_steps=args.max_low_steps,
                                          shape_success_fn=shape_success_fn)
+                # All tasks (evaluate, collect, ppo) feed the policies the same inputs.
+                CORRECTIONS_AS_FIRST["on"] = bool(args.corrections_as_first)
+                if args.corrections_as_first:
+                    print("[BC] corrections handled as first folds (correction flag cleared for the policies)", flush=True)
                 if args.task == "collect":
                     torch.manual_seed(args.seed)
                     np.random.seed(args.seed)
@@ -808,8 +847,8 @@ def main():
                         "pair_distances_m": _as_numpy(distances).tolist(),
                         "shape_metrics": shape_metrics,
                         **bridge.reward_log(),
-                        # collect_ppo_episode adds -1 to the high-level option per failed pick
-                        "pick_fail_penalty": float(-sum(
+                        # collect_ppo_episode adds PICK_FAIL_PENALTY to the high-level option per failed pick
+                        "pick_fail_penalty": float(PICK_FAIL_PENALTY * sum(
                             e["event"] == "pick" and not e["initialized"] for e in events)),
                     }
 
@@ -853,9 +892,6 @@ def main():
                     print("PPO_SINGLE_EPISODE " + json.dumps(stats, ensure_ascii=False), flush=True)
                 else:
                     PRE_CORRECTION_VIEW["path"] = args.pre_correction_view
-                    CORRECTIONS_AS_FIRST["on"] = bool(args.corrections_as_first)
-                    if args.corrections_as_first:
-                        print("[BC] corrections handled as first folds (correction flag cleared for the policies)", flush=True)
                     result = run_episode(bridge, high_model, low_model,
                                          args.grasp_mode, (lower, upper),
                                          max_iterations=args.max_iterations,
