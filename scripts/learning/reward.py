@@ -43,7 +43,7 @@ def compute_reward(
     drop_penalty = -5.0 if dropped else 0.0
 
     # 6. 스텝 패널티
-    step_penalty = -0.01
+    step_penalty = -0.002  # same as scripts/rl/fold_mdp.STEP_PENALTY
 
     # 7. 최종 보상
     total_reward = (
