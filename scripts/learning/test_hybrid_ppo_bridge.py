@@ -731,3 +731,29 @@ def test_drop_after_slip_remains_terminal():
     assert not b.invalid[1]
 
     assert reward[0] < reward[1]
+
+
+def test_repick_keeps_pick_phase_within_budget():
+    ex = ScriptedGraspMockExecutor([False, False, False, False, True])
+    b = HybridPPOBridge(ex, [(0, 1), (2, 3)], settle_seconds=0.5,
+                        max_low_steps=20, max_repicks=1)
+
+    _, info = b.begin_pick(torch.zeros((1, 2)))
+    assert info["repick"].all() and info["repick_count"].item() == 1
+    assert int(b.phase[0]) == b.PICK and not b.invalid.any()
+
+    # Budget used up: the next failed pick ends the episode as before.
+    _, info = b.begin_pick(torch.zeros((1, 2)))
+    assert not info["repick"].any()
+    assert int(b.phase[0]) == b.DONE and b.invalid.all()
+
+
+def test_success_bonus_is_configurable():
+    corners = torch.zeros((1, 4, 3))
+    success = torch.tensor([True])
+    none = torch.tensor([False])
+    terms = mdp.fold_reward_terms(corners, corners, [(0, 1), (2, 3)], success, none,
+                                  success_bonus=25.0)
+    assert terms["success"].item() == 25.0
+    reward = mdp.fold_reward(corners, corners, [(0, 1), (2, 3)], success, none)
+    assert reward.item() == pytest.approx(mdp.SUCCESS_BONUS + mdp.STEP_PENALTY)

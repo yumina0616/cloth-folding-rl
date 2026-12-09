@@ -88,7 +88,8 @@ def update_lift_reference(
 REWARD_TERMS = ("dist", "success", "drop", "slip", "step")
 
 
-def fold_reward_terms(previous_corners, current_corners, pairs, success, dropped, slipped=None):
+def fold_reward_terms(previous_corners, current_corners, pairs, success, dropped, slipped=None,
+                      success_bonus=SUCCESS_BONUS):
     """Each reward term separately -> dict of (N,) tensors, keys REWARD_TERMS.
 
     fold_reward() is the sum of these terms. `dropped` and `slipped` use the
@@ -104,7 +105,7 @@ def fold_reward_terms(previous_corners, current_corners, pairs, success, dropped
         # 2. 거리 변화량에 따른 보상 -> (N, )
         "dist": DISTANCE_WEIGHT * (prev_dist - curr_dist),
         # 3. 성공 보너스 및 떨어짐·미끄러짐 패널티 -> (N,)
-        "success": SUCCESS_BONUS * success.float(),
+        "success": success_bonus * success.float(),
         "drop": DROP_PENALTY * dropped.float(),
         "slip": DROP_PENALTY * slipped.float(),
         # 4. 스텝 페널티 -> (N,)
@@ -112,9 +113,11 @@ def fold_reward_terms(previous_corners, current_corners, pairs, success, dropped
     }
 
 
-def fold_reward(previous_corners, current_corners, pairs, success, dropped):
+def fold_reward(previous_corners, current_corners, pairs, success, dropped,
+                success_bonus=SUCCESS_BONUS):
     """Reward per environment -> (N,). success, dropped: (N,) bool."""
-    terms = fold_reward_terms(previous_corners, current_corners, pairs, success, dropped)
+    terms = fold_reward_terms(previous_corners, current_corners, pairs, success, dropped,
+                              success_bonus=success_bonus)
     # 모든 항 합치기 (기존과 같은 순서) -> (N,)
     return terms["dist"] + terms["success"] + terms["drop"] + STEP_PENALTY
 

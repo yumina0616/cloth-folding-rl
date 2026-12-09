@@ -119,3 +119,60 @@ def test_bc_anchor_limits_drift():
 def test_anchor_requires_model():
     with pytest.raises(ValueError):
         ppo_update(FakeModel(3, 2), [], anchor_coef=1.0)
+
+
+def _critic_episodes(model, n=4, extra=5):
+    from scripts.rl.ppo_policy_update import PPOTransition as PT
+    rng = np.random.default_rng(0)
+    eps = []
+    for e in range(n):
+        ep = []
+        for t in range(6):
+            obs = rng.normal(size=3).astype(np.float32)
+            act = rng.normal(size=2).astype(np.float32)
+            with torch.no_grad():
+                val, logp, _ = model.policy.evaluate_actions(torch.tensor(obs[None]), torch.tensor(act[None]))
+            ep.append(PT(obs, act, float(logp.item()), float(val.item()), float(e), t == 5,
+                         critic_obs=np.concatenate([obs, np.full(extra, e, np.float32)])))
+        eps.append(ep)
+    return eps
+
+
+def test_privileged_critic_warmup_trains_only_critic(tmp_path):
+    from scripts.rl.ppo_policy_update import PrivilegedCritic
+    torch.manual_seed(0)
+    model = FakeModel(3, 2)
+    eps = _critic_episodes(model)
+    critic = PrivilegedCritic(8)
+    policy_before = [p.clone() for p in model.policy.parameters()]
+    critic_before = [p.clone() for p in critic.parameters()]
+    first = ppo_update(model, eps, epochs=1, minibatch_size=8, update_actor=False, critic=critic)
+    for _ in range(30):
+        last = ppo_update(model, eps, epochs=4, minibatch_size=8, update_actor=False, critic=critic)
+    assert all(torch.equal(p, q) for p, q in zip(model.policy.parameters(), policy_before))
+    assert any(not torch.equal(p, q) for p, q in zip(critic.parameters(), critic_before))
+    assert last['critic_loss'] < first['critic_loss']
+    critic.save(tmp_path / 'c.pt')
+    loaded = PrivilegedCritic.load_or_create(tmp_path / 'c.pt', 8)
+    obs = torch.as_tensor(np.stack([t.critic_obs for ep in eps for t in ep]))
+    assert torch.allclose(loaded(obs), critic(obs))
+    with pytest.raises(ValueError):
+        PrivilegedCritic.load_or_create(tmp_path / 'c.pt', 9)
+
+
+def test_privileged_critic_requires_critic_obs():
+    from scripts.rl.ppo_policy_update import PrivilegedCritic
+    model = FakeModel(3, 2)
+    eps = _critic_episodes(model)
+    eps[0][0].critic_obs = None
+    with pytest.raises(ValueError):
+        ppo_update(model, eps, critic=PrivilegedCritic(8))
+
+
+def test_privileged_critic_with_actor_update():
+    from scripts.rl.ppo_policy_update import PrivilegedCritic
+    torch.manual_seed(0)
+    model = FakeModel(3, 2)
+    result = ppo_update(model, _critic_episodes(model), epochs=2, minibatch_size=8,
+                        critic=PrivilegedCritic(8))
+    assert result['updates'] > 0 and result['critic_loss'] is not None

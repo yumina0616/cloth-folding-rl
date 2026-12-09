@@ -15,7 +15,7 @@ import math
 import torch
 
 from scripts.rl.fold_mdp import (
-    REWARD_TERMS, fold_reward, fold_reward_terms, fold_success, pair_distances,
+    REWARD_TERMS, SUCCESS_BONUS, fold_reward, fold_reward_terms, fold_success, pair_distances,
 )
 
 
@@ -29,7 +29,8 @@ class HybridPPOBridge:
                  settle_seconds=1.0, max_low_steps=5000,
                  shape_success_fn=None, final_settle_seconds=0.0,
                  max_corrections=0, retreat_after_release=False,
-                 terminal_settle_seconds=0.0):
+                 terminal_settle_seconds=0.0, max_repicks=0,
+                 success_bonus=SUCCESS_BONUS):
         if len(pairs) != 2:
             raise ValueError("Expected exactly two ordered source-destination pairs")
         if success_threshold <= 0 or settle_seconds < 0 or max_low_steps < 1:
@@ -53,6 +54,14 @@ class HybridPPOBridge:
         )
 
         self.max_corrections = max_corrections
+        # Failed picks the high level may redo per episode (the scripted grasp
+        # already opened the gripper and backed off). 0 = a failed pick ends it.
+        if not isinstance(max_repicks, int) or max_repicks < 0:
+            raise ValueError("Invalid repick limit")
+        self.max_repicks = max_repicks
+        if not math.isfinite(success_bonus) or success_bonus < 0:
+            raise ValueError("Invalid success bonus")
+        self.success_bonus = float(success_bonus)
         self.retreat_after_release = retreat_after_release
         if retreat_after_release and self.n != 1:
             raise ValueError("Scripted retreat currently requires one environment")
@@ -78,6 +87,7 @@ class HybridPPOBridge:
             self.n, device=self.device, dtype=torch.bool
         )
         self.grasp_retry_count = torch.zeros_like(self.low_steps)
+        self.repick_count = torch.zeros_like(self.low_steps)
         self.total_grasp_retries = torch.zeros_like(self.low_steps)
         self.slip_penalized = torch.zeros_like(self.invalid)
 
@@ -173,10 +183,15 @@ class HybridPPOBridge:
         ) & active
 
         failed = active & ~ok & ~skipped
+        # Within the repick budget a failed pick returns to PICK (new high-level
+        # decision on the current cloth); past it the episode ends as before.
+        repick = failed & (self.repick_count < self.max_repicks)
+        self.repick_count += repick.long()
+        terminal = failed & ~repick
 
-        self.invalid |= failed
+        self.invalid |= terminal
         self.phase = torch.where(active & ok, self.CARRY, self.phase)
-        self.phase = torch.where(failed, self.DONE, self.phase)
+        self.phase = torch.where(terminal, self.DONE, self.phase)
 
         # Skipping an unnecessary correction is not a failed grasp.
         self.phase = torch.where(skipped, self.SETTLE, self.phase)
@@ -206,6 +221,8 @@ class HybridPPOBridge:
             "grasp_retry_count": self.grasp_retry_count.clone(),
             "total_grasp_retries": self.total_grasp_retries.clone(),
             "correction_skipped": skipped,
+            "repick": repick,
+            "repick_count": self.repick_count.clone(),
             "details": info,
         }
 
@@ -358,7 +375,7 @@ class HybridPPOBridge:
         # Final success bonus only once, on completion; no false repeated bonus.
         reward = fold_reward(
             before, after, self.pairs, success,
-            failure | slip_event,
+            failure | slip_event, success_bonus=self.success_bonus,
         )
         rewarded = active | completed | terminal_completed
         reward = torch.where(
@@ -368,7 +385,7 @@ class HybridPPOBridge:
         )
         terms = fold_reward_terms(
             before, after, self.pairs, success,
-            failure, slip_event & ~failure,
+            failure, slip_event & ~failure, success_bonus=self.success_bonus,
         )
         for name, value in terms.items():
             self.reward_terms[name] += torch.where(rewarded, value, torch.zeros_like(value))

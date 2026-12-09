@@ -5,6 +5,7 @@ import statistics
 import subprocess
 from pathlib import Path
 from scripts.learning.training_progress import progress
+from scripts.learning.isaac_runner import run_isaac
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -47,7 +48,8 @@ def evaluate(args, current, seed, log):
         "--gripper_effort", "70",
         "--open_width", "0.04",
         "--press_depth", "0.0",
-        "--retries", "1",
+        "--retries", str(getattr(args, "retries", 1)),
+        "--max_repicks", str(getattr(args, "max_repicks", 0)),
         "--settle_seconds", "0.5",
         "--max_corrections", str(args.max_corrections),
         "--final_settle_seconds", str(args.final_settle_seconds),
@@ -56,14 +58,13 @@ def evaluate(args, current, seed, log):
         "presets=isaacsim_physx",
     ]
 
-    with log.open("w") as f:
-        subprocess.run(
-            cmd,
-            cwd=ROOT,
-            stdout=f,
-            stderr=subprocess.STDOUT,
-            check=True,
-        )
+    def has_result():
+        try:
+            return "\nBC_EVAL " in log.read_text(errors="replace")
+        except FileNotFoundError:
+            return False
+
+    run_isaac(cmd, log, has_result, cwd=ROOT, label=f"eval seed {seed}")
 
     lines = log.read_text(errors="replace").splitlines()
     results = [
@@ -105,13 +106,28 @@ def evaluate(args, current, seed, log):
     return result
 
 
+def wilson_interval(successes, n, z=1.96):
+    """95% Wilson score interval of a success rate -> [low, high]."""
+    if n == 0:
+        return [0.0, 1.0]
+    p = successes / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / denom
+    return [max(0.0, centre - half), min(1.0, centre + half)]
+
+
 def summarize(results):
     n = len(results)
+    successes = sum(r["success"] for r in results)
 
     return {
         "episodes": n,
-        "success_count": sum(r["success"] for r in results),
-        "success_rate": sum(r["success"] for r in results) / n,
+        "success_count": successes,
+        "success_rate": successes / n,
+        # 30 episodes at 75% give roughly +-15 %p: compare runs by overlap.
+        "success_ci95": wilson_interval(successes, n),
+        "repick_rate": sum(r.get("repick_count", 0) > 0 for r in results) / n,
         "mean_iou": statistics.mean(
             r["shape_metrics"]["iou"] for r in results
         ),

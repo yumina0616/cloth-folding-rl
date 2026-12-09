@@ -50,7 +50,7 @@ from scripts.learning.policy_contract import (
 )
 from scripts.rl.fold_executor import BatchedFoldExecutor, configure_fold_cfg
 from scripts.rl.hybrid_ppo_bridge import HybridPPOBridge
-from scripts.rl.fold_mdp import PICK_FAIL_PENALTY, pair_distances
+from scripts.rl.fold_mdp import PICK_FAIL_PENALTY, SUCCESS_BONUS, pair_distances
 from scripts.metrics.fold_shape_metric import fold_shape_success
 
 
@@ -67,6 +67,9 @@ HIGH_VARIANT = {"format": None, "pairs": None, "low": None, "high": None}
 PRE_CORRECTION_VIEW = {"path": None, "done": False}
 # When True, the policies see the correction flag as 0 (corrections handled like first folds).
 # The logged trajectory keeps the real flag.
+# Low-level decision interval: one policy decision is held for k physics steps
+# (1/120 s each). k=1 is the BC training setting.
+ACTION_REPEAT = {"k": 1}
 CORRECTIONS_AS_FIRST = {"on": False}  # capture once, right before the first correction pick
 
 
@@ -189,6 +192,41 @@ def policy_observation(bridge, grasp_mode, level):
     )
 
 
+CRITIC_EXTRA_DIM = 39
+
+
+def critic_observation(bridge, policy_obs):
+    """Policy input + privileged state for the asymmetric critic (training only).
+
+    The actor never sees this. Adds what decides success but the policy
+    features leave out: the full corner/TCP state, where the held vertex sits
+    relative to the TCP (a slip precursor), a cloth-shape summary, and
+    progress/time (the step penalty and timeout make value time dependent).
+    """
+    ex = bridge.ex
+    corners = _as_numpy(ex.corners())[0].reshape(-1)                  # 12
+    tcp = _as_numpy(ex.tcp())[0]                                      # 3
+    nodes = _as_numpy(ex.nodes())[0]                                  # (V, 3)
+    distances = _as_numpy(pair_distances(ex.corners(), bridge.pairs))[0]  # 2
+    held = int(_as_numpy(ex.held_vertex)[0])
+    held_offset = (nodes[held] - tcp) if held >= 0 else np.zeros(3)   # 3
+    lo, hi = nodes.min(0), nodes.max(0)
+    shape = np.concatenate([nodes.mean(0), nodes.std(0), lo, hi,      # 12 + 1
+                            [float((nodes[:, 2] > lo[2] + 0.01).mean())]])
+    progress_state = np.array([
+        float(held >= 0),
+        float(_as_numpy(bridge.pair_index)[0]),
+        float(_as_numpy(bridge.initial_pairs_completed)[0]),
+        float(_as_numpy(bridge.correction_count)[0]),
+        float(_as_numpy(bridge.low_steps)[0]) / float(bridge.max_low_steps),
+        float(_as_numpy(bridge.policy_steps)[0] + _as_numpy(bridge.settle_steps)[0]) / 10000.0,
+    ])                                                                # 6
+    extra = np.concatenate([corners, tcp, distances, held_offset, shape, progress_state])
+    assert extra.shape == (CRITIC_EXTRA_DIM,), extra.shape
+    return np.concatenate([np.asarray(policy_obs, dtype=np.float32),
+                           extra.astype(np.float32)])
+
+
 def high_policy_input(obs):
     """Raw 33-D high observation -> (model input, decode(model output) -> world pick XY).
 
@@ -254,6 +292,7 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
     lower, upper = low_bounds
     fixed_quat = None
     log = []
+    held_action, hold_left = None, 0
     for _ in range(max_iterations):
         phase = int(bridge.phase[0].item())
         if phase == bridge.DONE:
@@ -269,6 +308,7 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
                 capture_view(PRE_CORRECTION_VIEW["path"], bridge.ex.hold)
                 PRE_CORRECTION_VIEW["done"] = True
             fixed_quat = None
+            held_action, hold_left = None, 0
             obs = policy_observation(bridge, grasp_mode, "high")
             policy_obs, decode_pick = high_policy_input(obs)
             output, _ = high_model.predict(policy_obs, deterministic=True)
@@ -303,11 +343,19 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
             # SETTLE advances the simulator without taking an additional actor decision.
             if phase == bridge.SETTLE:
                 root_action = bridge.ex.action.detach().clone()
+                held_action, hold_left = None, 0
             else:
                 obs = policy_observation(bridge, grasp_mode, "low")
                 policy_obs, decode_command, fixed_quat = low_policy_input(
                     obs, fixed_quat, lower, upper, bridge.pairs)
-                output, _ = low_model.predict(policy_obs, deterministic=True)
+                if hold_left > 0:
+                    # Held decision: keep the policy output (lookahead target), but
+                    # decode it against the current state so the hand keeps moving.
+                    output = held_action
+                    hold_left -= 1
+                else:
+                    output, _ = low_model.predict(policy_obs, deterministic=True)
+                    held_action, hold_left = output, ACTION_REPEAT["k"] - 1
                 command = decode_command(output)
                 root_action = torch.as_tensor(command[None, :], device=bridge.device)
                 TRAJECTORY.append(np.concatenate([obs, command]).astype(np.float32))
@@ -342,6 +390,7 @@ def run_episode(bridge, high_model, low_model, grasp_mode, low_bounds, *, max_it
     return {
         "completed": int(bridge.phase[0]) == bridge.DONE,
         "correction_count": int(bridge.correction_count[0]),
+        "repick_count": int(getattr(bridge, "repick_count", [0])[0]),
         "invalid": bool(bridge.invalid[0]),
         "pair_distances_m": _as_numpy(final_distances).tolist(),
         "success": bool((final_distances <= bridge.threshold).all() and not bool(bridge.invalid[0])
@@ -367,6 +416,11 @@ def collect_ppo_episode(bridge, high_model, low_model,
     """
     from scripts.rl.ppo_policy_update import PPOTransition, sample_action
 
+    critic_fn = globals().get("critic_observation")  # tests load this function alone
+
+    def _critic_obs(bridge, policy_obs):
+        return None if critic_fn is None else critic_fn(bridge, policy_obs)
+
     lower, upper = low_bounds
     fixed_quat = None
     high_transitions = []
@@ -374,13 +428,16 @@ def collect_ppo_episode(bridge, high_model, low_model,
     current_low = []
     pending_high = None
     events = []
+    repeat = globals().get("ACTION_REPEAT", {"k": 1})["k"]
+    held_action, hold_left = None, 0
     for _ in range(max_iterations):
         phase = int(bridge.phase[0].item())
         if phase == bridge.DONE:
             break
         if phase == bridge.PICK:
             fixed_quat = None
-            if pending_high is not None or current_low:
+            held_action, hold_left = None, 0
+            if pending_high is not None:
                 raise RuntimeError("Previous option has not finished")
             obs = policy_observation(bridge, grasp_mode, "high")
             # Same model input/decoding as evaluation (tests load this function alone).
@@ -391,7 +448,8 @@ def collect_ppo_episode(bridge, high_model, low_model,
             pick_xy = decode_pick(raw)
             _, info = bridge.begin_pick(torch.as_tensor(pick_xy[None, :], device=bridge.device))
             # Store what the policy actually saw, so the PPO update matches it.
-            pending_high = PPOTransition(policy_obs, raw, log_prob, value, 0.0, False)
+            pending_high = PPOTransition(policy_obs, raw, log_prob, value, 0.0, False,
+                                         critic_obs=_critic_obs(bridge, policy_obs))
             skipped = ("correction_skipped" in info and bool(info["correction_skipped"][0]))
 
             events.append({
@@ -416,39 +474,66 @@ def collect_ppo_episode(bridge, high_model, low_model,
                 # Keep the high-level option until terminal settling ends.
                 continue
 
+            if not bool(info["pick_initialized"][0]) and int(bridge.phase[0]) == bridge.PICK:
+                # Failed pick within the repick budget: the fold continues with a
+                # new high-level decision. This option ends with the penalty only;
+                # the earlier carry is not blamed because the fold goes on.
+                pending_high.reward += PICK_FAIL_PENALTY
+                high_transitions.append(pending_high)
+                pending_high = None
+                continue
+
             if not bool(info["pick_initialized"][0]):
                 # Failed scripted pick: no low-level action exists for this option.
                 pending_high.reward += PICK_FAIL_PENALTY
                 pending_high.done = True
                 high_transitions.append(pending_high)
                 pending_high = None
+                if current_low:
+                    # The fold ends here: the earlier carry shares this failure.
+                    current_low[-1].reward += PICK_FAIL_PENALTY
+                    current_low[-1].done = True
+                    low_episodes.append(current_low)
+                    current_low = []
                 break
             continue
 
         if phase == bridge.CARRY:
+            held = hold_left > 0
             obs = policy_observation(bridge, grasp_mode, "low")
             low_input = globals().get("low_policy_input")  # tests load this function alone
             if low_input is not None:
                 policy_obs, decode_command, fixed_quat = low_input(
                     obs, fixed_quat, lower, upper, bridge.pairs)
-                raw, value, log_prob = sample_action(low_model, policy_obs)
-                command = decode_command(raw)
             else:
                 policy_obs = obs
-                raw, value, log_prob = sample_action(low_model, obs)
                 if len(lower) == 4:
                     if fixed_quat is None:
                         fixed_quat = obs[18:22].copy()
-                    command = decode_low_policy_action(
-                        raw, lower, upper, fixed_quat
-                    )
+                    quat = fixed_quat
+                    decode_command = lambda r: decode_low_policy_action(r, lower, upper, quat)
                 else:
-                    command = decode_low_action(raw, lower, upper)
+                    decode_command = lambda r: decode_low_action(r, lower, upper)
+            if held:
+                # Held decision: keep the policy output (lookahead target) and decode
+                # it against the current state, so the hand keeps its normal speed.
+                raw = held_action
+                hold_left -= 1
+            else:
+                raw, value, log_prob = sample_action(low_model, policy_obs)
+                held_action, hold_left = raw, repeat - 1
+            command = decode_command(raw)
             root_action = torch.as_tensor(command[None, :], device=bridge.device)
             _, rewards, _, info = bridge.step_low_level(root_action)
             reward = float(rewards[0].item())
-            current_low.append(PPOTransition(policy_obs, raw, log_prob, value, reward, False))
+            if held:
+                # The reward of held steps belongs to the decision that is held.
+                current_low[-1].reward += reward
+            else:
+                current_low.append(PPOTransition(policy_obs, raw, log_prob, value, reward, False,
+                                                 critic_obs=_critic_obs(bridge, policy_obs)))
         elif phase == bridge.SETTLE:
+            held_action, hold_left = None, 0
             # No new policy action: give delayed settling reward to the most
             # recent real action (and to its high-level pick option).
             if not current_low and not bool(
@@ -487,11 +572,14 @@ def collect_ppo_episode(bridge, high_model, low_model,
                 "invalid": bool(info["invalid"][0]),
                 "low_samples": len(current_low),
             })
-            if current_low:
+            # One low trajectory per whole fold: the first carry keeps
+            # going through the next pick, so its GAE return includes the
+            # final fold result (success bonus/shape), not just its own carry.
+            if current_low and new_phase == bridge.DONE:
                 current_low[-1].done = True
                 low_episodes.append(current_low)
                 current_low = []
-            elif new_phase != bridge.DONE:
+            elif not current_low and new_phase != bridge.DONE:
                 raise RuntimeError(
                     "Nonterminal option without low-level actions"
                 )
@@ -601,6 +689,10 @@ def build_parser():
     parser.add_argument("--finger_static_friction", type=float, default=2.)
     parser.add_argument("--gripper_effort", type=float, default=70.)
     parser.add_argument("--retries", type=int, default=1)
+    parser.add_argument("--max_repicks", type=int, default=0,
+                        help="Failed picks per episode the high level may redo at a new spot (0 = a failed pick ends the episode)")
+    parser.add_argument("--success_bonus", type=float, default=SUCCESS_BONUS,
+                        help="Reward for a successful fold (collection reward only)")
     parser.add_argument("--oracle_pick", action="store_true")
     parser.add_argument("--gripper_hold_stiffness", type=float, default=None,
                         help="Raise finger stiffness to this value [N/m] only after the fingers have closed")
@@ -610,6 +702,8 @@ def build_parser():
                         help="Record an MP4 of the evaluation episode into this folder (needs --viz kit)")
     parser.add_argument("--trajectory", type=Path, default=None,
                         help="Save per-step low-level observations (29) and commands (8) of the evaluation episode (.npy)")
+    parser.add_argument("--action_repeat", type=int, default=1,
+                        help="Hold each low-level decision for this many physics steps")
     parser.add_argument("--corrections_as_first", action="store_true",
                         help="Policies see corrections as first folds (correction flag cleared in their inputs)")
     parser.add_argument("--pre_correction_view", type=Path, default=None,
@@ -781,9 +875,16 @@ def main():
                                          max_corrections=args.max_corrections,
                                          retreat_after_release=True,
                                          max_low_steps=args.max_low_steps,
-                                         shape_success_fn=shape_success_fn)
+                                         shape_success_fn=shape_success_fn,
+                                         max_repicks=args.max_repicks,
+                                         success_bonus=args.success_bonus)
                 # All tasks (evaluate, collect, ppo) feed the policies the same inputs.
                 CORRECTIONS_AS_FIRST["on"] = bool(args.corrections_as_first)
+                if args.action_repeat < 1:
+                    raise ValueError("--action_repeat must be >= 1")
+                ACTION_REPEAT["k"] = int(args.action_repeat)
+                if args.action_repeat > 1:
+                    print(f"[BC] low-level decisions held for {args.action_repeat} steps", flush=True)
                 if args.corrections_as_first:
                     print("[BC] corrections handled as first folds (correction flag cleared for the policies)", flush=True)
                 if args.task == "collect":
@@ -805,6 +906,8 @@ def main():
                             "value": float(t.value),
                             "reward": float(t.reward),
                             "done": bool(t.done),
+                            "critic_obs": (None if t.critic_obs is None
+                                           else np.asarray(t.critic_obs).tolist()),
                         } for t in ep] for ep in episodes]
 
                     final_corners = executor.corners()
@@ -840,6 +943,7 @@ def main():
                         ),
                         "completed": int(bridge.phase[0]) == bridge.DONE,
                         "correction_count": int(bridge.correction_count[0]),
+                        "repick_count": int(bridge.repick_count[0]),
                         "invalid": bool(bridge.invalid[0]),
                         "corner_success": corner_ok,
                         "shape_success": bool(shape_ok),

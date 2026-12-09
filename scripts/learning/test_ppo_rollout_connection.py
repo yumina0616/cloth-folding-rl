@@ -30,6 +30,7 @@ class T:
     value: float
     reward: float
     done: bool
+    critic_obs: object = None
 
 
 def fake_sample(model, observation):
@@ -108,9 +109,11 @@ def test_two_options_collect_settling_rewards_and_done(monkeypatch):
     assert len(high) == 1 and len(high[0]) == 2
     assert [x.reward for x in high[0]] == [5., 5.]
     assert [x.done for x in high[0]] == [False, True]
-    assert len(low) == 2 and all(len(ep) == 1 for ep in low)
-    assert [ep[0].reward for ep in low] == [5., 5.]
-    assert all(ep[-1].done for ep in low)
+    # Both carries form one low trajectory, so the first carry's return
+    # includes the final fold result.
+    assert len(low) == 1 and len(low[0]) == 2
+    assert [x.reward for x in low[0]] == [5., 5.]
+    assert [x.done for x in low[0]] == [False, True]
 
 
 def test_failed_pick_without_low_samples_is_not_updated(monkeypatch):
@@ -183,7 +186,7 @@ def test_correction_rollout(monkeypatch):
 
     assert len(high) == 1
     assert len(high[0]) == 3
-    assert len(low) == 3
+    assert len(low) == 1 and len(low[0]) == 3
 
     assert [x.done for x in high[0]] == [
         False, False, True
@@ -195,9 +198,8 @@ def test_correction_rollout(monkeypatch):
 
     assert all(ep[-1].done for ep in low)
 
-    assert [sum(x.reward for x in ep) for ep in low] == [
-        5.0, 5.0, 5.0
-    ]
+    assert [x.reward for x in low[0]] == [5.0, 5.0, 5.0]
+    assert [x.done for x in low[0]] == [False, False, True]
 
 
 class SkippedCorrectionFakeBridge(CorrectionFakeBridge):
@@ -285,7 +287,7 @@ def test_skipped_correction_has_no_low_level_samples(monkeypatch):
     assert len(high) == 1
     assert len(high[0]) == 3
 
-    assert len(low) == 2
+    assert len(low) == 1 and len(low[0]) == 2
     assert bridge.low_ticks == 2
 
     assert [x.reward for x in high[0]] == [
@@ -296,9 +298,9 @@ def test_skipped_correction_has_no_low_level_samples(monkeypatch):
         False, False, True
     ]
 
-    assert [sum(x.reward for x in ep) for ep in low] == [
-        5.0, 5.0
-    ]
+    # Terminal settling after a skipped correction now also reaches the
+    # last real low-level action.
+    assert [x.reward for x in low[0]] == [5.0, 15.0]
 
     assert all(ep[-1].done for ep in low)
 
@@ -372,15 +374,13 @@ def test_scripted_retry_creates_no_extra_low_trajectory(monkeypatch):
 
     assert len(high) == 1
     assert len(high[0]) == 2
-    assert len(low) == 2
+    assert len(low) == 1 and len(low[0]) == 2
 
     assert [x.reward for x in high[0]] == [5.0, 5.0]
 
     assert [x.done for x in high[0]] == [False, True]
 
-    assert [sum(x.reward for x in ep) for ep in low] == [
-        5.0, 5.0
-    ]
+    assert [x.reward for x in low[0]] == [5.0, 5.0]
 
     assert all(ep[-1].done for ep in low)
     assert sum(len(ep) for ep in low) == bridge.low_ticks
@@ -440,11 +440,11 @@ def test_four_dimensional_rollout(monkeypatch):
         max_iterations=12,
     )
 
-    assert len(low) == 2
+    assert len(low) == 1 and len(low[0]) == 2
     assert len(commands) == 2
 
-    for i, episode in enumerate(low):
-        assert episode[0].action.shape == (4,)
+    for i, transition in enumerate(low[0]):
+        assert transition.action.shape == (4,)
         assert commands[i].shape == (1, 8)
 
         np.testing.assert_allclose(
@@ -491,3 +491,72 @@ def test_failed_pick_uses_pick_fail_penalty(monkeypatch):
     high, low = fn(FakeBridge(failed=True), FakeModel(2), FakeModel(8), 'physical',
                    (np.zeros(8), np.ones(8)), max_iterations=12, allow_empty_low=True)
     assert low == [] and high[0][-1].reward == -5.0 and high[0][-1].done
+
+
+class SlowCarryBridge(FakeBridge):
+    """Each carry lasts 5 physics steps before release."""
+
+    def step_low_level(self, action):
+        if self.phase[0] == self.CARRY:
+            self.carry_ticks = getattr(self, 'carry_ticks', 0) + 1
+            self.actions = getattr(self, 'actions', []) + [action]
+            if self.carry_ticks % 5:
+                info = {"status": {"slipped": torch.tensor([False]), "dropped": torch.tensor([False]),
+                                   "lift_verified": torch.tensor([True])},
+                        "timeout": torch.tensor([False]), "released": torch.tensor([False]),
+                        "invalid": torch.tensor([False])}
+                return None, torch.tensor([1.0]), None, info
+        return super().step_low_level(action)
+
+
+def test_action_repeat_holds_decisions_and_sums_rewards(monkeypatch):
+    setup_modules(monkeypatch)
+    fn = load_collector()
+    fn.__globals__['policy_observation'] = lambda b, m, level: np.zeros(33 if level == 'high' else 29)
+    fn.__globals__['decode_action'] = lambda raw: np.array([0.5, 0.1])
+    # Each step decodes against the current state: the command changes even while held.
+    decoded = []
+    def decode(raw, lo, hi):
+        decoded.append(np.asarray(raw).copy())
+        return np.full(8, float(len(decoded)))
+    fn.__globals__['decode_low_action'] = decode
+    fn.__globals__['ACTION_REPEAT'] = {'k': 2}
+    bridge = SlowCarryBridge()
+    high, low = fn(bridge, FakeModel(2), FakeModel(8), 'physical',
+                   (np.zeros(8), np.ones(8)), max_iterations=40)
+    # 5 steps per carry, decisions every 2 steps -> 3 decisions per carry.
+    assert len(low) == 1 and len(low[0]) == 6
+    # Per carry: 1+1 | 1+1 | 2 (release) + 3 (settle)
+    assert [x.reward for x in low[0]] == [2., 2., 5.] * 2
+    assert sum(x.reward for x in low[0]) == sum(x.reward for x in high[0])
+    assert len(bridge.actions) == 10
+    # Held steps re-decode the held policy output instead of repeating the old command.
+    assert len(decoded) == 10
+    assert len({float(a[0, 0]) for a in bridge.actions}) == 10
+    assert np.array_equal(decoded[0], decoded[1]) and np.array_equal(decoded[2], decoded[3])
+
+
+class RepickBridge(FakeBridge):
+    """First pick fails but the bridge allows a repick (phase stays PICK)."""
+
+    def begin_pick(self, xy):
+        if not getattr(self, 'failed_once', False):
+            self.failed_once = True
+            return None, {'pick_initialized': torch.tensor([False])}
+        return super().begin_pick(xy)
+
+
+def test_repick_continues_episode_with_penalized_option(monkeypatch):
+    setup_modules(monkeypatch)
+    fn = load_collector()
+    fn.__globals__['policy_observation'] = lambda b, m, level: np.zeros(33 if level == 'high' else 29)
+    fn.__globals__['decode_action'] = lambda raw: np.array([0.5, 0.1])
+    fn.__globals__['decode_low_action'] = lambda raw, lo, hi: np.ones(8)
+    high, low = fn(RepickBridge(), FakeModel(2), FakeModel(8), 'physical',
+                   (np.zeros(8), np.ones(8)), max_iterations=20)
+    options = high[0]
+    # failed option (penalty only, not terminal) + the two normal options
+    assert len(options) == 3
+    assert options[0].reward == -5.0 and not options[0].done
+    assert options[-1].done
+    assert len(low) == 1 and low[0][-1].done

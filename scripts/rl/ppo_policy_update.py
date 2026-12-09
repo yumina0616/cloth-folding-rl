@@ -10,7 +10,9 @@ while low-policy reward is the bridge's per-active-action reward. Never add
 SETTLE frames as low-policy decisions. Each `PPOTransition` sequence must end
 with done=True (no terminal bootstrap). Truncation bootstrapping is NOT handled.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import torch
@@ -25,6 +27,55 @@ class PPOTransition:
     value: float
     reward: float
     done: bool
+    # Privileged simulator state for an asymmetric critic (training only).
+    critic_obs: Optional[np.ndarray] = None
+
+
+class PrivilegedCritic(torch.nn.Module):
+    """Value network on PPOTransition.critic_obs (asymmetric actor-critic).
+
+    Lives next to the SB3 checkpoint (`<level>_critic.pt`); the actor never
+    sees its inputs. Inputs are standardized with statistics frozen at the
+    first update, so a saved critic keeps meaning the same thing.
+    """
+
+    def __init__(self, input_dim, hidden=256, learning_rate=3e-4):
+        super().__init__()
+        self.input_dim = int(input_dim)
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(self.input_dim, hidden), torch.nn.Tanh(),
+            torch.nn.Linear(hidden, hidden), torch.nn.Tanh(),
+            torch.nn.Linear(hidden, 1))
+        self.register_buffer("obs_mean", torch.zeros(self.input_dim))
+        self.register_buffer("obs_std", torch.ones(self.input_dim))
+        self.register_buffer("fitted", torch.zeros((), dtype=torch.bool))
+        self.optimizer = torch.optim.Adam(self.net.parameters(), lr=learning_rate)
+
+    def fit_normalizer(self, observations):
+        if not bool(self.fitted):
+            self.obs_mean.copy_(observations.mean(0))
+            self.obs_std.copy_(observations.std(0, unbiased=False).clamp_min(1e-3))
+            self.fitted.fill_(True)
+
+    def forward(self, observations):
+        return self.net((observations - self.obs_mean) / self.obs_std).squeeze(-1)
+
+    def save(self, path):
+        torch.save({"input_dim": self.input_dim, "state": self.state_dict(),
+                    "optimizer": self.optimizer.state_dict()}, path)
+
+    @classmethod
+    def load_or_create(cls, path, input_dim, learning_rate=3e-4):
+        critic = cls(input_dim, learning_rate=learning_rate)
+        if path is not None and Path(path).exists():
+            data = torch.load(path, map_location="cpu")
+            if data["input_dim"] != input_dim:
+                raise ValueError(f"Critic input {data['input_dim']} != {input_dim}")
+            critic.load_state_dict(data["state"])
+            critic.optimizer.load_state_dict(data["optimizer"])
+        for group in critic.optimizer.param_groups:
+            group["lr"] = float(learning_rate)
+        return critic
 
 
 def sample_action(model, observation):
@@ -71,7 +122,7 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
                gamma=0.99, gae_lambda=0.95, clip_range=0.2,
                value_coef=0.5, entropy_coef=0.0, max_grad_norm=0.5,
                update_actor=True, learning_rate=None, target_kl=None,
-               anchor_model=None, anchor_coef=0.0):
+               anchor_model=None, anchor_coef=0.0, critic=None):
     """One clipped-PPO update on fresh complete episodes for one SB3 PPO model.
 
     update_actor=False trains only the value head (critic warm-up): the loss
@@ -83,6 +134,9 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
     anchor_model/anchor_coef add anchor_coef * KL(policy || anchor) per sample,
     so the actor cannot drift far from the frozen BC policy across rounds
     (target_kl only limits the step away from the previous round's policy).
+    critic: a PrivilegedCritic. Its values on critic_obs replace the SB3 value
+    head for GAE and the value loss; after an actor early stop the remaining
+    epochs keep training the critic only.
     """
     if epochs < 1 or minibatch_size < 1 or clip_range <= 0 or max_grad_norm <= 0:
         raise ValueError("Invalid PPO hyperparameters")
@@ -98,6 +152,19 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
     use_anchor = update_actor and anchor_coef > 0
     if use_anchor:
         anchor_model.policy.set_training_mode(False)
+    critic_obs = None
+    if critic is not None:
+        if any(t.critic_obs is None for ep in episodes for t in ep):
+            raise ValueError("critic needs critic_obs on every transition")
+        critic_obs = torch.as_tensor(np.stack([
+            np.asarray(t.critic_obs, dtype=np.float32) for ep in episodes for t in ep]))
+        if critic_obs.shape[1] != critic.input_dim or not torch.isfinite(critic_obs).all():
+            raise ValueError("critic_obs shape/finiteness mismatch")
+        critic.fit_normalizer(critic_obs)
+        with torch.no_grad():
+            critic_values = critic(critic_obs).numpy()
+        flat_values = iter(critic_values.tolist())
+        episodes = [[replace(t, value=float(next(flat_values))) for t in ep] for ep in episodes]
     flat, advantages, returns = advantages_from_complete_episodes(
         episodes, gamma=gamma, gae_lambda=gae_lambda)
     obs = np.stack([np.asarray(t.observation, dtype=np.float32) for t in flat])
@@ -116,7 +183,9 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
         advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
     model.policy.set_training_mode(True)
     losses = []
-    kls, clip_fractions, anchor_kls = [], [], []
+    kls, clip_fractions, anchor_kls, critic_losses = [], [], [], []
+    # Without a privileged critic, critic warm-up still trains the SB3 value head.
+    actor_active = critic is None or update_actor
     stopped_early = False
     epochs_done = 0
     for epoch in progress(
@@ -134,6 +203,16 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
             len(batches),
             f"PPO update epoch {epoch + 1}/{epochs}",
         ):
+            if critic is not None:
+                critic_loss = torch.nn.functional.mse_loss(
+                    critic(critic_obs[indices.cpu()]), returns[indices].cpu())
+                critic.optimizer.zero_grad(set_to_none=True)
+                critic_loss.backward()
+                torch.nn.utils.clip_grad_norm_(critic.parameters(), max_grad_norm)
+                critic.optimizer.step()
+                critic_losses.append(float(critic_loss.detach()))
+                if not actor_active:
+                    continue
             values, log_probs, entropy = model.policy.evaluate_actions(
                 observations[indices], actions[indices])
             values = values.flatten()
@@ -146,12 +225,17 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
             if (update_actor and target_kl is not None
                     and approx_kl > 1.5 * target_kl):
                 stopped_early = True
-                break
+                actor_active = False
+                if critic is None:
+                    break
+                continue
             surrogate = ratio * advantages[indices]
             clipped = torch.clamp(ratio, 1.0 - clip_range, 1.0 + clip_range) * advantages[indices]
             policy_loss = -torch.minimum(surrogate, clipped).mean()
             value_loss = torch.nn.functional.mse_loss(values, returns[indices])
             entropy_loss = (-entropy.mean() if entropy is not None else log_probs.mean())
+            if critic is not None:
+                value_loss = value_loss.detach() * 0  # SB3 value head unused
             if update_actor:
                 loss = policy_loss + value_coef * value_loss + entropy_coef * entropy_loss
                 if use_anchor:
@@ -170,14 +254,17 @@ def ppo_update(model, episodes, *, epochs=4, minibatch_size=64,
             model.policy.optimizer.step()
             losses.append(float(loss.detach().cpu()))
         kls.extend(epoch_kls)
-        epochs_done = epoch + 1
-        if stopped_early:
+        if actor_active or critic is None:
+            epochs_done = epoch + 1
+        if stopped_early and critic is None:
             break
     model.policy.set_training_mode(False)
     return {"samples": len(flat), "updates": len(losses),
             "mean_loss": float(np.mean(losses)) if losses else 0.0,
             "actor_updated": bool(update_actor), "epochs_done": epochs_done,
-            "approx_kl": float(np.mean(kls)), "clip_fraction": float(np.mean(clip_fractions)),
+            "approx_kl": float(np.mean(kls)) if kls else 0.0,
+            "clip_fraction": float(np.mean(clip_fractions)) if clip_fractions else 0.0,
+            "critic_loss": float(np.mean(critic_losses)) if critic_losses else None,
             "stopped_early": stopped_early,
             "anchor_kl": float(np.mean(anchor_kls)) if anchor_kls else None}
 
